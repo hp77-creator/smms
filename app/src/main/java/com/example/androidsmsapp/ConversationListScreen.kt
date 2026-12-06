@@ -2,6 +2,7 @@ package com.example.androidsmsapp
 
 import android.content.Context
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -16,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Person
@@ -51,6 +53,7 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
     var refreshTrigger by remember { mutableIntStateOf(0) }
     var scrollPosition by remember { mutableStateOf(ConversationScrollPosition()) }
     var searchQuery by remember { mutableStateOf("") }
+    var isSearchActive by remember { mutableStateOf(false) }
     var selectedFilter by remember { mutableStateOf(MessageCategoryFilter.ALL) }
     val scope = rememberCoroutineScope()
 
@@ -75,6 +78,11 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
         headerTitle = "Messages",
         searchQuery = searchQuery,
         onSearchQueryChange = { searchQuery = it },
+        isSearchActive = isSearchActive,
+        onSearchActiveChange = { active ->
+            isSearchActive = active
+            if (!active) searchQuery = ""
+        },
         selectedFilter = selectedFilter,
         onFilterSelected = { selectedFilter = it },
         onSaveScrollPosition = { index, offset, anchorThreadId ->
@@ -116,6 +124,8 @@ fun ConversationListScreen(
     headerTitle: String? = "Messages",
     searchQuery: String = "",
     onSearchQueryChange: (String) -> Unit = {},
+    isSearchActive: Boolean = false,
+    onSearchActiveChange: (Boolean) -> Unit = {},
     selectedFilter: MessageCategoryFilter = MessageCategoryFilter.ALL,
     onFilterSelected: (MessageCategoryFilter) -> Unit = {},
     searchHits: List<IndexedSearchHit> = emptyList(),
@@ -130,9 +140,19 @@ fun ConversationListScreen(
 ) {
     var showNewMessageDialog by remember { mutableStateOf(false) }
     var conversationToDelete by remember { mutableStateOf<Conversation?>(null) }
-    var searchFocused by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+    val searchOpen = isSearchActive || searchQuery.isNotEmpty()
+
+    val exitSearch = {
+        focusManager.clearFocus()
+        onSearchQueryChange("")
+        onSearchActiveChange(false)
+    }
+
+    BackHandler(enabled = searchOpen) {
+        exitSearch()
+    }
 
     val conversationByThread = remember(conversations) {
         conversations.associateBy { it.threadId }
@@ -196,14 +216,14 @@ fun ConversationListScreen(
     )
 
     val persistCurrentScroll = {
-        if (conversations.isNotEmpty() && searchQuery.isEmpty() && selectedFilter == MessageCategoryFilter.ALL) {
+        if (conversations.isNotEmpty() && !searchOpen && selectedFilter == MessageCategoryFilter.ALL) {
             val idx = listState.firstVisibleItemIndex.coerceIn(0, conversations.lastIndex)
             val anchorId = conversations.getOrNull(idx)?.threadId
             onSaveScrollPosition(idx, listState.firstVisibleItemScrollOffset, anchorId)
         }
     }
 
-    DisposableEffect(conversations, searchQuery, selectedFilter) {
+    DisposableEffect(conversations, searchOpen, selectedFilter) {
         onDispose {
             persistCurrentScroll()
         }
@@ -221,19 +241,88 @@ fun ConversationListScreen(
 
     Scaffold(
         topBar = {
-            if (!headerTitle.isNullOrBlank()) {
-                TopAppBar(
-                    title = { Text(headerTitle) }
-                )
+            Surface(color = MaterialTheme.colorScheme.background) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                ) {
+                    if (!headerTitle.isNullOrBlank() && !searchOpen) {
+                        TopAppBar(
+                            title = { Text(headerTitle) }
+                        )
+                    }
+                    // Pinned in Scaffold topBar so soft keyboard never scrolls/pushes it out of the window
+                    TextField(
+                        value = searchQuery,
+                        onValueChange = { newValue ->
+                            if (!isSearchActive && newValue.isNotEmpty()) {
+                                onSearchActiveChange(true)
+                            }
+                            onSearchQueryChange(newValue)
+                        },
+                        placeholder = { Text("Search messages") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(28.dp),
+                        leadingIcon = {
+                            if (searchOpen) {
+                                IconButton(onClick = exitSearch) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ArrowBack,
+                                        contentDescription = "Exit search"
+                                    )
+                                }
+                            } else {
+                                IconButton(onClick = {
+                                    onSearchActiveChange(true)
+                                    searchFocusRequester.requestFocus()
+                                }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Search,
+                                        contentDescription = "Search"
+                                    )
+                                }
+                            }
+                        },
+                        trailingIcon = {
+                            if (searchOpen) {
+                                IconButton(onClick = exitSearch) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Close search"
+                                    )
+                                }
+                            }
+                        },
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            disabledIndicatorColor = Color.Transparent
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .focusRequester(searchFocusRequester)
+                            .onFocusChanged { state ->
+                                if (state.isFocused && !isSearchActive) {
+                                    onSearchActiveChange(true)
+                                }
+                            }
+                    )
+                }
             }
         },
-        bottomBar = bottomBar,
+        bottomBar = if (searchOpen) ({}) else bottomBar,
         floatingActionButton = {
-            FloatingActionButton(onClick = { showNewMessageDialog = true }) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = "New message"
-                )
+            if (!searchOpen) {
+                FloatingActionButton(onClick = { showNewMessageDialog = true }) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "New message"
+                    )
+                }
             }
         }
     ) { padding ->
@@ -241,53 +330,8 @@ fun ConversationListScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
         ) {
-            // Material 3 docked-style Search Bar at top of conversation list
-            TextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search messages") },
-                singleLine = true,
-                shape = RoundedCornerShape(28.dp),
-                leadingIcon = {
-                    IconButton(onClick = {
-                        searchFocused = true
-                        searchFocusRequester.requestFocus()
-                    }) {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = "Search"
-                        )
-                    }
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty() || searchFocused) {
-                        IconButton(onClick = {
-                            onSearchQueryChange("")
-                            searchFocused = false
-                            focusManager.clearFocus()
-                        }) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Close search"
-                            )
-                        }
-                    }
-                },
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    disabledIndicatorColor = Color.Transparent
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .focusRequester(searchFocusRequester)
-                    .onFocusChanged { searchFocused = it.isFocused }
-            )
-
             // Quick category filter chips (FlowRow wraps cleanly on narrow screens without conflicting with LazyColumn scroll assertions)
             FlowRow(
                 modifier = Modifier
@@ -332,9 +376,8 @@ fun ConversationListScreen(
                 }
             }
 
-            val isListEmpty = if (showingIndexedHits) searchHits.isEmpty() else displayedConversations.isEmpty()
-
-            if (isListEmpty) {
+            if (searchOpen && searchQuery.isBlank()) {
+                // Active search with no query yet: show a clean empty canvas below the search bar
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -343,68 +386,95 @@ fun ConversationListScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Filled.Email,
+                            imageVector = Icons.Filled.Search,
                             contentDescription = null,
-                            modifier = Modifier.size(48.dp),
+                            modifier = Modifier.size(44.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        val emptyTitle = when {
-                            searchQuery.isNotBlank() -> "No matching messages"
-                            selectedFilter != MessageCategoryFilter.ALL -> "No ${selectedFilter.label.lowercase()} messages"
-                            else -> "No messages yet"
-                        }
                         Text(
-                            text = emptyTitle,
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "Type to search messages, senders, or transactions",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
-                        )
-                        if (searchQuery.isBlank() && selectedFilter == MessageCategoryFilter.ALL) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Tap + to start a new conversation",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                }
-            } else if (showingIndexedHits) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp)
-                ) {
-                    items(searchHits, key = { it.id }) { hit ->
-                        val resolvedTitle = conversationByThread[hit.threadId]?.contactName
-                            ?: getCachedContactName(hit.sender)
-                            ?: hit.sender
-                        IndexedMessageHitCard(
-                            hit = hit,
-                            displaySender = resolvedTitle,
-                            useHighlightSnippet = true,
-                            onClick = {
-                                val targetAddress = conversationByThread[hit.threadId]?.address ?: hit.sender
-                                onChatSelected(hit.threadId, targetAddress)
-                            }
                         )
                     }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp)
-                ) {
-                    items(displayedConversations, key = { it.threadId }) { convo ->
-                        ConversationItem(
-                            conversation = convo,
-                            onClick = {
-                                persistCurrentScroll()
-                                onChatSelected(convo.threadId, convo.address)
-                            },
-                            onLongClick = { conversationToDelete = convo }
-                        )
+                val isListEmpty = if (showingIndexedHits) searchHits.isEmpty() else displayedConversations.isEmpty()
+
+                if (isListEmpty) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Filled.Email,
+                                contentDescription = null,
+                                modifier = Modifier.size(48.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            val emptyTitle = when {
+                                searchQuery.isNotBlank() -> "No matching messages"
+                                selectedFilter != MessageCategoryFilter.ALL -> "No ${selectedFilter.label.lowercase()} messages"
+                                else -> "No messages yet"
+                            }
+                            Text(
+                                text = emptyTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                textAlign = TextAlign.Center
+                            )
+                            if (searchQuery.isBlank() && selectedFilter == MessageCategoryFilter.ALL) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Tap + to start a new conversation",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                } else if (showingIndexedHits) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
+                        items(searchHits, key = { it.id }) { hit ->
+                            val resolvedTitle = conversationByThread[hit.threadId]?.contactName
+                                ?: getCachedContactName(hit.sender)
+                                ?: hit.sender
+                            IndexedMessageHitCard(
+                                hit = hit,
+                                displaySender = resolvedTitle,
+                                useHighlightSnippet = true,
+                                onClick = {
+                                    val targetAddress = conversationByThread[hit.threadId]?.address ?: hit.sender
+                                    onChatSelected(hit.threadId, targetAddress)
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
+                        items(displayedConversations, key = { it.threadId }) { convo ->
+                            ConversationItem(
+                                conversation = convo,
+                                onClick = {
+                                    persistCurrentScroll()
+                                    onChatSelected(convo.threadId, convo.address)
+                                },
+                                onLongClick = { conversationToDelete = convo }
+                            )
+                        }
                     }
                 }
             }

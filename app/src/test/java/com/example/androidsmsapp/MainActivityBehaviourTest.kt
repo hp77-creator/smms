@@ -328,8 +328,24 @@ class MainActivityBehaviourTest {
                     .none { it.layoutInfo.isPlaced }
             )
 
-            // Switch back to All and run FTS4 search
+            // Switch back to All, tap Search messages -> empty active search state, pinned inside window
             composeRule.onNodeWithText("All").performClick()
+            composeRule.onNodeWithText("Search messages").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("Type to search messages, senders, or transactions")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            val searchBounds = composeRule.onNodeWithText("Search messages").fetchSemanticsNode().boundsInRoot
+            assertTrue("Search bar should stay inside window top: $searchBounds", searchBounds.top >= 0f)
+            assertTrue(
+                composeRule.onAllNodesWithText("AD-HDFCBK-S").fetchSemanticsNodes().none { it.layoutInfo.isPlaced }
+            )
+            composeRule.onNodeWithText("Insights").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("New message").assertDoesNotExist()
+
+            // Type query -> only matching search results appear
             composeRule.onNodeWithText("Search messages").performTextInput("swiggy")
             composeRule.waitUntil(timeoutMillis = 5000) {
                 shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
@@ -343,6 +359,17 @@ class MainActivityBehaviourTest {
                     .fetchSemanticsNodes()
                     .none { it.layoutInfo.isPlaced }
             )
+
+            // Exit search -> restores full conversations and bottom navigation
+            composeRule.onNodeWithContentDescription("Exit search").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("AX-MYNTRA-P").fetchSemanticsNodes().any { it.layoutInfo.isPlaced } &&
+                    composeRule.onAllNodesWithText("Insights").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Insights").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("New message").assertIsDisplayed()
         }
     }
 
