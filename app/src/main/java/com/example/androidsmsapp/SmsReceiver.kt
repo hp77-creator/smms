@@ -50,7 +50,7 @@ class SmsReceiver : BroadcastReceiver() {
                 Log.d("SmsReceiver", "Received SMS from: $address")
                 val threadId = SmsRepository.getOrCreateThreadId(context, address)
                 val isViewingThread = ActiveChatTracker.activeThreadId.value == threadId
-                SmsRepository.insertIncomingSms(
+                val inserted = SmsRepository.insertIncomingSms(
                     context = context,
                     address = address,
                     body = body,
@@ -58,7 +58,20 @@ class SmsReceiver : BroadcastReceiver() {
                     read = if (isViewingThread) 1 else 0
                 )
 
-                if (!isViewingThread) {
+                if (inserted.messageId != null && SmsIndexRepository.isInitialSyncDone(context)) {
+                    SmsIndexRepository.indexMessage(
+                        context = context,
+                        id = inserted.messageId,
+                        threadId = inserted.threadId,
+                        sender = address,
+                        body = body,
+                        timestamp = timestamp,
+                        isIncoming = true
+                    )
+                }
+
+                val isMuted = SmsIndexRepository.isSenderMuted(context, address)
+                if (!isViewingThread && !isMuted) {
                     val senderName = getContactName(context, address)
                     val unreadMessages = SmsRepository.getUnreadInboxMessages(context, threadId)
                     NotificationHelper.showIncomingSmsNotification(

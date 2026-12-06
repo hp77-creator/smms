@@ -88,11 +88,19 @@ class MainActivityBehaviourTest {
 
             // Navigate into ChatScreen
             composeRule.onNodeWithText("Alice").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("See you soon").fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithText("See you soon").assertIsDisplayed()
             composeRule.onNodeWithContentDescription("Back").assertIsDisplayed()
 
             // Navigate back to ConversationListScreen
             composeRule.onNodeWithContentDescription("Back").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Messages").fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithText("Messages").assertIsDisplayed()
         }
     }

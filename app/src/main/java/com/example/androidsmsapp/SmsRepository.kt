@@ -1,5 +1,6 @@
 package com.example.androidsmsapp
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
@@ -56,6 +57,11 @@ data class ChatMessage(
 data class MessagePage(
     val messages: List<ChatMessage>,
     val hasMore: Boolean
+)
+
+data class InsertedSms(
+    val messageId: Long?,
+    val threadId: Long
 )
 
 /**
@@ -525,14 +531,30 @@ object SmsRepository {
         }
         smsManager?.sendTextMessage(address, null, body, null, null)
 
+        val timestamp = System.currentTimeMillis()
         val values = ContentValues().apply {
             put(Telephony.Sms.ADDRESS, address)
             put(Telephony.Sms.BODY, body)
-            put(Telephony.Sms.DATE, System.currentTimeMillis())
+            put(Telephony.Sms.DATE, timestamp)
             put(Telephony.Sms.READ, 1)
             put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
         }
-        context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
+        val insertedUri = context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
+        if (SmsIndexRepository.isInitialSyncDone(context)) {
+            val messageId = insertedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
+            if (messageId != null && messageId > 0L) {
+                val threadId = Telephony.Threads.getOrCreateThreadId(context, address)
+                SmsIndexRepository.indexMessage(
+                    context = context,
+                    id = messageId,
+                    threadId = threadId,
+                    sender = address,
+                    body = body,
+                    timestamp = timestamp,
+                    isIncoming = false
+                )
+            }
+        }
     }
 
     suspend fun insertIncomingSms(
@@ -541,7 +563,7 @@ object SmsRepository {
         body: String,
         timestamp: Long,
         read: Int
-    ): Long = withContext(Dispatchers.IO) {
+    ): InsertedSms = withContext(Dispatchers.IO) {
         val values = ContentValues().apply {
             put(Telephony.Sms.ADDRESS, address)
             put(Telephony.Sms.BODY, body)
@@ -549,8 +571,10 @@ object SmsRepository {
             put(Telephony.Sms.READ, read)
             put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
         }
-        context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
-        Telephony.Threads.getOrCreateThreadId(context, address)
+        val insertedUri = context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+        val messageId = insertedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
+        val threadId = Telephony.Threads.getOrCreateThreadId(context, address)
+        InsertedSms(messageId = messageId, threadId = threadId)
     }
 
     suspend fun markThreadAsRead(context: Context, threadId: Long): Int = withContext(Dispatchers.IO) {
@@ -603,6 +627,7 @@ object SmsRepository {
             "${Telephony.Sms.THREAD_ID} = ?",
             arrayOf(threadId.toString())
         )
+        SmsIndexRepository.deleteThreadFromIndexIfPresent(context, threadId)
     }
 
     suspend fun deleteMessage(context: Context, messageId: Long) = withContext(Dispatchers.IO) {
@@ -611,5 +636,6 @@ object SmsRepository {
             "${Telephony.Sms._ID} = ?",
             arrayOf(messageId.toString())
         )
+        SmsIndexRepository.deleteMessageFromIndexIfPresent(context, messageId)
     }
 }
