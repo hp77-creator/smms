@@ -35,7 +35,11 @@ class SmsDataOperationsTest {
         ShadowContentResolver.registerProviderInternal("sms", smsProvider)
         ShadowContentResolver.registerProviderInternal("mms-sms", smsProvider)
         ShadowContentResolver.registerProviderInternal(ContactsContract.AUTHORITY, contactsProvider)
-        shadowOf(app).grantPermissions(Manifest.permission.READ_CONTACTS)
+        shadowOf(app).grantPermissions(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        ActiveChatTracker.setActiveThread(null)
     }
 
     @Test
@@ -120,12 +124,38 @@ class SmsDataOperationsTest {
 
         SmsReceiver().onReceive(app, intent)
 
+        val deadline = System.currentTimeMillis() + 3000
+        while (smsProvider.allMessages().isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+
         val inserted = smsProvider.allMessages()
         assertEquals(1, inserted.size)
         assertEquals("+15551234567", inserted[0].address)
         assertEquals("Hello!", inserted[0].body)
         assertEquals(0, inserted[0].read)
         assertEquals(Telephony.Sms.MESSAGE_TYPE_INBOX, inserted[0].type)
+    }
+
+    @Test
+    fun smsReceiver_concatenatesMultipartPdusIntoSingleMessage() {
+        val pdu1 = buildTestSmsDeliverPdu(sender = "+15551234567", body = "Part 1 ")
+        val pdu2 = buildTestSmsDeliverPdu(sender = "+15551234567", body = "Part 2")
+        val intent = Intent(Telephony.Sms.Intents.SMS_DELIVER_ACTION).apply {
+            putExtra("pdus", arrayOf(pdu1, pdu2))
+            putExtra("format", "3gpp")
+        }
+
+        SmsReceiver().onReceive(app, intent)
+
+        val deadline = System.currentTimeMillis() + 3000
+        while (smsProvider.allMessages().isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+
+        val inserted = smsProvider.allMessages()
+        assertEquals(1, inserted.size)
+        assertEquals("Part 1 Part 2", inserted[0].body)
     }
 
     @Test

@@ -72,11 +72,13 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
         _activeChat.value = ActiveChat(threadId, address)
         ActiveChatTracker.setActiveThread(threadId)
+        NotificationHelper.cancelThreadNotification(getApplication(), threadId)
         _currentContactName.value = address
         _messages.value = emptyList()
         _hasMoreMessages.value = false
 
         viewModelScope.launch {
+            SmsRepository.markThreadAsRead(getApplication(), threadId)
             loadMessagesInternal()
             _currentContactName.value = withContext(Dispatchers.IO) {
                 getContactName(getApplication(), address)

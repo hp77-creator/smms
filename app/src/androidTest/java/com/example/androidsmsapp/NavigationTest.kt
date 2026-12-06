@@ -1,5 +1,6 @@
 package com.example.androidsmsapp
 
+import android.os.Build
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,11 +13,20 @@ import org.junit.runner.RunWith
 class NavigationTest {
 
     @get:Rule
-    val permissionRule: GrantPermissionRule = GrantPermissionRule.grant(
-        android.Manifest.permission.READ_CONTACTS,
-        android.Manifest.permission.READ_SMS,
-        android.Manifest.permission.SEND_SMS
-    )
+    val permissionRule: GrantPermissionRule = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        GrantPermissionRule.grant(
+            android.Manifest.permission.READ_CONTACTS,
+            android.Manifest.permission.READ_SMS,
+            android.Manifest.permission.SEND_SMS,
+            android.Manifest.permission.POST_NOTIFICATIONS
+        )
+    } else {
+        GrantPermissionRule.grant(
+            android.Manifest.permission.READ_CONTACTS,
+            android.Manifest.permission.READ_SMS,
+            android.Manifest.permission.SEND_SMS
+        )
+    }
 
     @get:Rule
     val composeTestRule = createAndroidComposeRule<MainActivity>()
