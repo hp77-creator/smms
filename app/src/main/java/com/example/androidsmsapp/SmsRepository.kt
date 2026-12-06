@@ -7,9 +7,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -21,7 +23,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -69,6 +75,11 @@ object ActiveChatTracker {
 object SmsRepository {
 
     const val DEFAULT_MESSAGE_PAGE_SIZE = 50
+    const val INITIAL_CONVERSATION_PAGE_SIZE = 30
+    private const val SNAPSHOT_PREFS = "sms_cold_start_cache"
+    private const val SNAPSHOT_KEY = "top_conversations"
+    private const val SNAPSHOT_LIMIT = 25
+    private const val TAG = "SmsPerf"
 
     private val SIMPLE_THREADS_URI: Uri = Telephony.Threads.CONTENT_URI
         .buildUpon()
@@ -76,6 +87,7 @@ object SmsRepository {
         .build()
 
     private val CANONICAL_ADDRESSES_URI: Uri = Uri.parse("content://mms-sms/canonical-addresses")
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private val messageTimeFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("MMM dd, hh:mm a", Locale.getDefault())
@@ -119,25 +131,116 @@ object SmsRepository {
     }
 
     /**
-     * Loads one summary entry per conversation thread using the lightweight
-     * mms-sms/conversations?simple=true projection when available, falling back
-     * to scanning Telephony.Sms only if the device blocks the threads URI.
+     * Progressive cold-start conversation loader:
+     * 1) Emits cached top snapshot immediately if present.
+     * 2) Queries up to [INITIAL_CONVERSATION_PAGE_SIZE] threads and emits right away
+     *    with cached/phone names, then resolves contact names for those visible rows.
+     * 3) If more threads exist, loads the remainder and refreshes the cold-start snapshot.
+     */
+    fun loadConversationsProgressive(
+        context: Context,
+        includeCachedSnapshot: Boolean = true,
+        initialPageSize: Int = INITIAL_CONVERSATION_PAGE_SIZE
+    ): Flow<List<Conversation>> = flow {
+        val startMs = SystemClock.elapsedRealtime()
+        if (includeCachedSnapshot) {
+            val snapshot = readSnapshot(context)
+            if (snapshot.isNotEmpty()) {
+                emit(snapshot)
+            }
+        }
+
+        val initialBatch = queryThreads(context, limit = initialPageSize)
+        val threadsMs = SystemClock.elapsedRealtime() - startMs
+
+        if (initialBatch.threads.isEmpty()) {
+            saveSnapshot(context, emptyList())
+            emit(emptyList())
+            return@flow
+        }
+
+        // Emit first-page threads immediately using already-cached names or phone numbers
+        val quickList = initialBatch.threads.map { thread ->
+            val cachedName = getCachedContactName(thread.address)
+            if (cachedName != null && cachedName != thread.contactName) {
+                thread.copy(contactName = cachedName)
+            } else {
+                thread
+            }
+        }
+        emit(quickList)
+
+        // Resolve contact names for the first page in bulk
+        val contactsStartMs = SystemClock.elapsedRealtime()
+        val initialNames = preloadContactNames(context, quickList.map { it.address })
+        val contactsMs = SystemClock.elapsedRealtime() - contactsStartMs
+        val resolvedInitial = quickList.map { thread ->
+            thread.copy(contactName = initialNames[thread.address] ?: thread.address)
+        }
+        emit(resolvedInitial)
+
+        val finalConversations = if (initialBatch.hasMore) {
+            val fullBatch = queryThreads(context, limit = Int.MAX_VALUE)
+            val allNames = preloadContactNames(context, fullBatch.threads.map { it.address })
+            fullBatch.threads.map { thread ->
+                thread.copy(contactName = allNames[thread.address] ?: thread.address)
+            }
+        } else {
+            resolvedInitial
+        }
+
+        if (initialBatch.hasMore) {
+            emit(finalConversations)
+        }
+        saveSnapshot(context, finalConversations)
+        val totalMs = SystemClock.elapsedRealtime() - startMs
+        Log.d(TAG, "loadConversationsProgressive: threads=${threadsMs}ms contacts=${contactsMs}ms total=${totalMs}ms count=${finalConversations.size}")
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Loads all conversation summaries in one shot (retained for direct suspend callers).
      */
     suspend fun loadConversations(context: Context): List<Conversation> = withContext(Dispatchers.IO) {
-        val rawThreads = querySimpleThreads(context) ?: queryThreadsFromSmsTable(context)
-        if (rawThreads.isEmpty()) return@withContext emptyList()
+        val startMs = SystemClock.elapsedRealtime()
+        val batch = queryThreads(context, limit = Int.MAX_VALUE)
+        if (batch.threads.isEmpty()) {
+            saveSnapshot(context, emptyList())
+            return@withContext emptyList()
+        }
 
-        val contactNames = preloadContactNames(context, rawThreads.map { it.address })
-        rawThreads
-            .map { thread ->
-                thread.copy(contactName = contactNames[thread.address] ?: thread.address)
-            }
-            .sortedByDescending { it.timestamp }
+        val contactNames = preloadContactNames(context, batch.threads.map { it.address })
+        val result = batch.threads.map { thread ->
+            thread.copy(contactName = contactNames[thread.address] ?: thread.address)
+        }
+        saveSnapshot(context, result)
+        Log.d(TAG, "loadConversations: ${SystemClock.elapsedRealtime() - startMs}ms count=${result.size}")
+        result
     }
 
-    private fun querySimpleThreads(context: Context): List<Conversation>? {
+    private data class ThreadBatch(
+        val threads: List<Conversation>,
+        val hasMore: Boolean
+    )
+
+    private fun queryThreads(context: Context, limit: Int): ThreadBatch {
+        val simpleResult = querySimpleThreads(context, limit)
+        if (simpleResult != null) {
+            return ThreadBatch(
+                threads = simpleResult.threads.sortedByDescending { it.timestamp },
+                hasMore = simpleResult.hasMore
+            )
+        }
+        val fallbackResult = queryThreadsFromSmsTable(context, limit)
+        return ThreadBatch(
+            threads = fallbackResult.threads.sortedByDescending { it.timestamp },
+            hasMore = fallbackResult.hasMore
+        )
+    }
+
+    private fun querySimpleThreads(context: Context, limit: Int): ThreadBatch? {
         val canonicalMap = loadCanonicalAddresses(context) ?: return null
         val list = mutableListOf<Conversation>()
+        var hasMore = false
         return try {
             val cursor = context.contentResolver.query(
                 SIMPLE_THREADS_URI,
@@ -155,6 +258,10 @@ object SmsRepository {
                 if (idIdx == -1 || recipientIdx == -1 || snippetIdx == -1) return null
 
                 while (it.moveToNext()) {
+                    if (list.size >= limit) {
+                        hasMore = true
+                        break
+                    }
                     val threadId = it.getLong(idIdx)
                     val date = if (dateIdx != -1) it.getLong(dateIdx) else 0L
                     val recipientIds = it.getString(recipientIdx).orEmpty()
@@ -163,7 +270,7 @@ object SmsRepository {
                     list.add(Conversation(threadId, address, snippet, address, date))
                 }
             }
-            list
+            ThreadBatch(list, hasMore)
         } catch (e: Exception) {
             null
         }
@@ -200,16 +307,19 @@ object SmsRepository {
         recipientIds: String,
         canonicalMap: Map<Long, String>
     ): String {
-        val tokens = recipientIds.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (tokens.isEmpty()) return "Unknown"
-        val addresses = tokens.mapNotNull { token ->
-            token.toLongOrNull()?.let { canonicalMap[it] }
+        val trimmed = recipientIds.trim()
+        if (trimmed.isEmpty()) return "Unknown"
+        if (!trimmed.contains(' ')) {
+            return trimmed.toLongOrNull()?.let { canonicalMap[it] } ?: "Unknown"
         }
+        val addresses = trimmed.split(WHITESPACE_REGEX)
+            .mapNotNull { token -> token.toLongOrNull()?.let { canonicalMap[it] } }
         return if (addresses.isEmpty()) "Unknown" else addresses.joinToString(", ")
     }
 
-    private fun queryThreadsFromSmsTable(context: Context): List<Conversation> {
+    private fun queryThreadsFromSmsTable(context: Context, limit: Int): ThreadBatch {
         val list = mutableListOf<Conversation>()
+        var hasMore = false
         val cursor = context.contentResolver.query(
             Telephony.Sms.CONTENT_URI,
             arrayOf(Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
@@ -228,6 +338,10 @@ object SmsRepository {
             while (it.moveToNext()) {
                 val threadId = it.getLong(threadIdIndex)
                 if (seenThreads.add(threadId)) {
+                    if (list.size >= limit) {
+                        hasMore = true
+                        break
+                    }
                     val address = it.getString(addressIndex) ?: "Unknown"
                     val body = it.getString(bodyIndex) ?: ""
                     val date = if (dateIndex != -1) it.getLong(dateIndex) else 0L
@@ -235,7 +349,67 @@ object SmsRepository {
                 }
             }
         }
-        return list
+        return ThreadBatch(list, hasMore)
+    }
+
+    internal fun readSnapshot(context: Context): List<Conversation> {
+        return try {
+            val raw = context.applicationContext
+                .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+                .getString(SNAPSHOT_KEY, null)
+                ?: return emptyList()
+            val array = JSONArray(raw)
+            val result = ArrayList<Conversation>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                result.add(
+                    Conversation(
+                        threadId = obj.getLong("t"),
+                        address = obj.getString("a"),
+                        snippet = obj.getString("s"),
+                        contactName = obj.getString("c"),
+                        timestamp = obj.optLong("d", 0L)
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    internal fun saveSnapshot(context: Context, conversations: List<Conversation>) {
+        try {
+            val array = JSONArray()
+            val count = minOf(conversations.size, SNAPSHOT_LIMIT)
+            for (i in 0 until count) {
+                val c = conversations[i]
+                array.put(
+                    JSONObject().apply {
+                        put("t", c.threadId)
+                        put("a", c.address)
+                        put("s", c.snippet)
+                        put("c", c.contactName)
+                        put("d", c.timestamp)
+                    }
+                )
+            }
+            context.applicationContext
+                .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(SNAPSHOT_KEY, array.toString())
+                .apply()
+        } catch (e: Exception) {
+            // Snapshot caching is best-effort
+        }
+    }
+
+    internal fun clearSnapshot(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(SNAPSHOT_KEY)
+            .apply()
     }
 
     /**

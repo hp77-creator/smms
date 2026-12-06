@@ -7,9 +7,11 @@ import android.net.Uri
 import android.provider.ContactsContract
 import android.telephony.PhoneNumberUtils
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val contactCache = ConcurrentHashMap<String, String>()
+private val suffixIndex = ConcurrentHashMap<String, CopyOnWriteArrayList<Pair<String, String>>>()
 private val contactsPreloaded = AtomicBoolean(false)
 
 /**
@@ -21,18 +23,47 @@ internal fun normalizePhoneKey(phoneNumber: String): String {
     return normalized.ifBlank { phoneNumber }
 }
 
+private fun suffixKey(phoneNumber: String): String? {
+    val digits = buildString(phoneNumber.length) {
+        for (ch in phoneNumber) {
+            if (ch.isDigit()) append(ch)
+        }
+    }
+    if (digits.length < 7) return null
+    return if (digits.length > 10) digits.substring(digits.length - 10) else digits
+}
+
 /**
  * Clears the in-memory contact name cache so subsequent lookups reflect
  * newly added, edited, or deleted contacts.
  */
 fun invalidateContactCache() {
     contactCache.clear()
+    suffixIndex.clear()
     contactsPreloaded.set(false)
 }
 
 /**
+ * Fast non-blocking cache lookup returning an already-known display name or null.
+ */
+fun getCachedContactName(phoneNumber: String): String? {
+    val key = normalizePhoneKey(phoneNumber)
+    contactCache[key]?.let { return it }
+
+    val suffix = suffixKey(key) ?: return null
+    val candidates = suffixIndex[suffix] ?: return null
+    for ((storedNumber, name) in candidates) {
+        if (PhoneNumberUtils.compare(storedNumber, phoneNumber)) {
+            contactCache.putIfAbsent(key, name)
+            return name
+        }
+    }
+    return null
+}
+
+/**
  * Preloads all contacts with phone numbers in a single ContactsContract query,
- * avoiding N+1 PhoneLookup IPC calls when rendering the conversation list.
+ * avoiding N+1 PhoneLookup IPC calls (including for unknown/OTP/short-code senders).
  */
 fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map<String, String> {
     if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
@@ -58,7 +89,12 @@ fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map
                     while (cursor.moveToNext()) {
                         val number = cursor.getString(numIdx) ?: continue
                         val name = cursor.getString(nameIdx) ?: continue
-                        contactCache.putIfAbsent(normalizePhoneKey(number), name)
+                        val key = normalizePhoneKey(number)
+                        contactCache.putIfAbsent(key, name)
+                        suffixKey(key)?.let { suffix ->
+                            suffixIndex.getOrPut(suffix) { CopyOnWriteArrayList() }
+                                .add(number to name)
+                        }
                     }
                 }
             }
@@ -68,10 +104,21 @@ fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map
         }
     }
 
+    val preloadedAllContacts = contactsPreloaded.get()
     val result = HashMap<String, String>(phoneNumbers.size)
     for (number in phoneNumbers) {
-        val key = normalizePhoneKey(number)
-        result[number] = contactCache[key] ?: getContactName(context, number)
+        val cached = getCachedContactName(number)
+        if (cached != null) {
+            result[number] = cached
+        } else if (preloadedAllContacts) {
+            // All phone contacts are already in memory; avoid expensive per-sender PhoneLookup IPC
+            // for unknown/OTP/short-code senders.
+            val key = normalizePhoneKey(number)
+            contactCache.putIfAbsent(key, number)
+            result[number] = number
+        } else {
+            result[number] = getContactName(context, number)
+        }
     }
     return result
 }
@@ -81,9 +128,9 @@ fun getContactName(context: Context, phoneNumber: String): String {
         return phoneNumber
     }
 
-    val cacheKey = normalizePhoneKey(phoneNumber)
-    contactCache[cacheKey]?.let { return it }
+    getCachedContactName(phoneNumber)?.let { return it }
 
+    val cacheKey = normalizePhoneKey(phoneNumber)
     val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(phoneNumber))
     val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)
     var contactName = phoneNumber

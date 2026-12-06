@@ -7,6 +7,7 @@ import android.provider.ContactsContract
 import android.provider.Telephony
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,6 +31,7 @@ class SmsDataOperationsTest {
     fun setUp() {
         invalidateContactCache()
         app = ApplicationProvider.getApplicationContext()
+        SmsRepository.clearSnapshot(app)
         smsProvider = FakeSmsProvider()
         contactsProvider = FakeContactsProvider()
         ShadowContentResolver.registerProviderInternal("sms", smsProvider)
@@ -190,6 +192,43 @@ class SmsDataOperationsTest {
         val page2 = SmsRepository.loadMessagesPage(app, threadId = 10L, limit = 5)
         assertEquals(5, page2.messages.size)
         assertFalse(page2.hasMore)
+    }
+
+    @Test
+    fun loadConversationsProgressive_emitsSnapshotThenFirstPageThenFullList() = runTest {
+        contactsProvider.addContact("1", "Contact 35", "+15550000035")
+        SmsRepository.saveSnapshot(
+            app,
+            listOf(Conversation(999L, "+15559999999", "Cached snippet", "Cached Name", 10L))
+        )
+        for (i in 1..35) {
+            val suffix = i.toString().padStart(2, '0')
+            smsProvider.seedMessage(
+                "+155500000$suffix",
+                "Body $i",
+                date = i * 1000L,
+                type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+                threadId = i.toLong()
+            )
+        }
+
+        val emissions = SmsRepository.loadConversationsProgressive(
+            context = app,
+            includeCachedSnapshot = true,
+            initialPageSize = 30
+        ).toList()
+
+        assertTrue("Expected >= 4 progressive emissions, got ${emissions.size}", emissions.size >= 4)
+        assertEquals(1, emissions[0].size)
+        assertEquals("Cached Name", emissions[0][0].contactName)
+        assertEquals(30, emissions[1].size)
+        assertEquals(35L, emissions[1][0].threadId)
+        assertEquals(30, emissions[2].size)
+        assertEquals("Contact 35", emissions[2][0].contactName)
+        assertEquals(35, emissions.last().size)
+        assertEquals(25, SmsRepository.readSnapshot(app).size)
+        assertEquals("Contact 35", SmsRepository.readSnapshot(app)[0].contactName)
+        assertEquals(0, contactsProvider.phoneLookupQueryCount)
     }
 
     /**

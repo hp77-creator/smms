@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,16 +41,17 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
     private var conversationsStale = true
     private var startedObserving = false
+    private var conversationLoadJob: Job? = null
 
     fun startObserving() {
         if (startedObserving) return
         startedObserving = true
 
-        refreshVisibleData()
+        loadConversationsProgressively(includeSnapshot = true)
         viewModelScope.launch {
             SmsRepository.observeSmsAndContactChanges(getApplication()).collect {
                 if (_activeChat.value == null) {
-                    loadConversationsInternal()
+                    loadConversationsProgressively(includeSnapshot = false)
                 } else {
                     conversationsStale = true
                     loadMessagesInternal()
@@ -59,10 +61,10 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshVisibleData() {
-        viewModelScope.launch {
-            if (_activeChat.value == null) {
-                loadConversationsInternal()
-            } else {
+        if (_activeChat.value == null) {
+            loadConversationsProgressively(includeSnapshot = false)
+        } else {
+            viewModelScope.launch {
                 loadMessagesInternal()
             }
         }
@@ -73,7 +75,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         _activeChat.value = ActiveChat(threadId, address)
         ActiveChatTracker.setActiveThread(threadId)
         NotificationHelper.cancelThreadNotification(getApplication(), threadId)
-        _currentContactName.value = address
+        _currentContactName.value = getCachedContactName(address) ?: address
         _messages.value = emptyList()
         _hasMoreMessages.value = false
 
@@ -113,9 +115,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         _messages.value = emptyList()
         _hasMoreMessages.value = false
         if (conversationsStale) {
-            viewModelScope.launch {
-                loadConversationsInternal()
-            }
+            loadConversationsProgressively(includeSnapshot = false)
         }
     }
 
@@ -140,7 +140,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteConversation(threadId: Long) {
         viewModelScope.launch {
             SmsRepository.deleteConversation(getApplication(), threadId)
-            loadConversationsInternal()
+            loadConversationsProgressively(includeSnapshot = false)
         }
     }
 
@@ -152,9 +152,17 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun loadConversationsInternal() {
+    private fun loadConversationsProgressively(includeSnapshot: Boolean) {
+        conversationLoadJob?.cancel()
         conversationsStale = false
-        _conversations.value = SmsRepository.loadConversations(getApplication())
+        conversationLoadJob = viewModelScope.launch {
+            SmsRepository.loadConversationsProgressive(
+                context = getApplication(),
+                includeCachedSnapshot = includeSnapshot
+            ).collect { list ->
+                _conversations.value = list
+            }
+        }
     }
 
     private suspend fun loadMessagesInternal() {
