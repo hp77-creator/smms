@@ -7,13 +7,20 @@ import android.provider.Telephony
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.Locale
 
-enum class MessageCategoryFilter {
-    ALL,
-    TRANSACTIONS,
-    OTPS,
-    PROMOS
+enum class MessageCategoryFilter(val label: String) {
+    ALL("All"),
+    TRANSACTIONS("Transactions"),
+    OTPS("OTPs"),
+    PROMOS("Promos")
+}
+
+enum class InsightsTimeframe(val label: String) {
+    THIS_MONTH("This Month"),
+    LAST_3_MONTHS("Last 3 Months"),
+    ALL_TIME("All Time")
 }
 
 data class SyncProgress(
@@ -291,6 +298,8 @@ object SmsIndexRepository {
         filter: MessageCategoryFilter = MessageCategoryFilter.ALL,
         limit: Int = 50
     ): List<IndexedSearchHit> = withContext(Dispatchers.IO) {
+        val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
+        if (!dbFile.exists()) return@withContext emptyList()
         val ftsQuery = buildFtsQuery(rawQuery) ?: return@withContext emptyList()
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
 
@@ -337,6 +346,8 @@ object SmsIndexRepository {
         filter: MessageCategoryFilter
     ): Set<Long>? = withContext(Dispatchers.IO) {
         if (filter == MessageCategoryFilter.ALL) return@withContext null
+        val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
+        if (!dbFile.exists()) return@withContext emptySet()
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
         val whereClause = when (filter) {
             MessageCategoryFilter.ALL -> return@withContext null
@@ -601,6 +612,75 @@ object SmsIndexRepository {
         "trai_category = ? AND timestamp >= ?",
         arrayOf(traiCategory, sinceTimestampMs.toString())
     )
+
+    suspend fun getMessagesByTxnType(
+        context: Context,
+        txnType: String,
+        sinceTimestampMs: Long = 0L
+    ): List<IndexedSearchHit> = queryDrillDown(
+        context,
+        "txn_type = ? AND timestamp >= ?",
+        arrayOf(txnType, sinceTimestampMs.toString())
+    )
+
+    suspend fun getMessagesByRecurringTitle(
+        context: Context,
+        title: String,
+        sinceTimestampMs: Long = 0L
+    ): List<IndexedSearchHit> = queryDrillDown(
+        context,
+        "(merchant = ? OR sender = ?) AND timestamp >= ?",
+        arrayOf(title, title, sinceTimestampMs.toString())
+    )
+
+    fun computeSinceTimestampMs(
+        timeframe: InsightsTimeframe,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        if (timeframe == InsightsTimeframe.ALL_TIME) return 0L
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeframe == InsightsTimeframe.LAST_3_MONTHS) {
+                add(Calendar.MONTH, -2)
+            }
+        }
+        return cal.timeInMillis
+    }
+
+    fun formatPaiseToInr(amountPaise: Long): String {
+        val absPaise = kotlin.math.abs(amountPaise)
+        val rupees = absPaise / 100L
+        val remPaise = (absPaise % 100L).toInt()
+        val formattedRupees = formatIndianGrouping(rupees)
+        val sign = if (amountPaise < 0) "-" else ""
+        return if (remPaise == 0) {
+            "${sign}₹$formattedRupees"
+        } else {
+            "${sign}₹$formattedRupees.${remPaise.toString().padStart(2, '0')}"
+        }
+    }
+
+    private fun formatIndianGrouping(number: Long): String {
+        val str = number.toString()
+        if (str.length <= 3) return str
+        val lastThree = str.takeLast(3)
+        val rest = str.dropLast(3)
+        val groupedRest = StringBuilder()
+        var count = 0
+        for (i in rest.length - 1 downTo 0) {
+            groupedRest.append(rest[i])
+            count++
+            if (count % 2 == 0 && i > 0) {
+                groupedRest.append(',')
+            }
+        }
+        return "${groupedRest.reverse()},$lastThree"
+    }
 
     private suspend fun queryDrillDown(
         context: Context,

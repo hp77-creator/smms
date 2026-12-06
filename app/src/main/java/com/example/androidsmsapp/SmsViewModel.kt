@@ -6,11 +6,38 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+enum class MainTab(val label: String) {
+    MESSAGES("Messages"),
+    INSIGHTS("Insights")
+}
+
+data class SyncUiState(
+    val isInitialSyncDone: Boolean = false,
+    val isSyncing: Boolean = false,
+    val scanned: Int = 0,
+    val total: Int = 0
+)
+
+data class InsightsUiState(
+    val isLoading: Boolean = false,
+    val spendOverview: SpendOverview = SpendOverview(0L, 0L, emptyList(), emptyList()),
+    val inboxHygiene: InboxHygiene = InboxHygiene(0, 0, 0, 0, emptyList()),
+    val recurringAndBills: List<RecurringBillItem> = emptyList()
+)
+
+data class InsightsDrillDown(
+    val title: String,
+    val subtitle: String? = null,
+    val isLoading: Boolean = true,
+    val hits: List<IndexedSearchHit> = emptyList()
+)
 
 data class ActiveChat(
     val threadId: Long,
@@ -53,10 +80,41 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingLaunchTarget = MutableStateFlow<SmsLaunchTarget?>(null)
     val pendingLaunchTarget: StateFlow<SmsLaunchTarget?> = _pendingLaunchTarget.asStateFlow()
 
+    private val _selectedTab = MutableStateFlow(MainTab.MESSAGES)
+    val selectedTab: StateFlow<MainTab> = _selectedTab.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _selectedFilter = MutableStateFlow(MessageCategoryFilter.ALL)
+    val selectedFilter: StateFlow<MessageCategoryFilter> = _selectedFilter.asStateFlow()
+
+    private val _searchHits = MutableStateFlow<List<IndexedSearchHit>>(emptyList())
+    val searchHits: StateFlow<List<IndexedSearchHit>> = _searchHits.asStateFlow()
+
+    private val _filteredThreadIds = MutableStateFlow<Set<Long>?>(null)
+    val filteredThreadIds: StateFlow<Set<Long>?> = _filteredThreadIds.asStateFlow()
+
+    private val _syncState = MutableStateFlow(SyncUiState())
+    val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
+
+    private val _insightsTimeframe = MutableStateFlow(InsightsTimeframe.THIS_MONTH)
+    val insightsTimeframe: StateFlow<InsightsTimeframe> = _insightsTimeframe.asStateFlow()
+
+    private val _insightsState = MutableStateFlow(InsightsUiState())
+    val insightsState: StateFlow<InsightsUiState> = _insightsState.asStateFlow()
+
+    private val _drillDown = MutableStateFlow<InsightsDrillDown?>(null)
+    val drillDown: StateFlow<InsightsDrillDown?> = _drillDown.asStateFlow()
+
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
     private var conversationsStale = true
     private var startedObserving = false
     private var conversationLoadJob: Job? = null
+    private var searchJob: Job? = null
+    private var syncJob: Job? = null
+    private var insightsLoadJob: Job? = null
+    private var drillDownJob: Job? = null
 
     fun setPendingLaunchTarget(target: SmsLaunchTarget) {
         _pendingLaunchTarget.value = target
@@ -87,14 +145,245 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
         loadConversationsProgressively(includeSnapshot = true)
         viewModelScope.launch {
+            val done = SmsIndexRepository.isInitialSyncDone(getApplication())
+            _syncState.value = _syncState.value.copy(isInitialSyncDone = done)
+        }
+        viewModelScope.launch {
             SmsRepository.observeSmsAndContactChanges(getApplication()).collect {
                 if (_activeChat.value == null) {
                     loadConversationsProgressively(includeSnapshot = false)
+                    refreshIndexBackedViewsIfSynced()
                 } else {
                     conversationsStale = true
                     loadMessagesInternal()
                 }
             }
+        }
+    }
+
+    fun selectTab(tab: MainTab) {
+        _selectedTab.value = tab
+        if (tab == MainTab.INSIGHTS) {
+            ensureIndexReady(triggerInsightsReload = true)
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            _searchHits.value = emptyList()
+            return
+        }
+        searchJob = viewModelScope.launch {
+            if (_syncState.value.isInitialSyncDone) {
+                delay(120)
+                _searchHits.value = SmsIndexRepository.searchMessages(
+                    context = getApplication(),
+                    rawQuery = query,
+                    filter = _selectedFilter.value
+                )
+            } else {
+                ensureIndexReady(triggerInsightsReload = false)
+            }
+        }
+    }
+
+    fun selectFilter(filter: MessageCategoryFilter) {
+        _selectedFilter.value = filter
+        viewModelScope.launch {
+            if (filter == MessageCategoryFilter.ALL) {
+                _filteredThreadIds.value = null
+            } else if (_syncState.value.isInitialSyncDone) {
+                _filteredThreadIds.value = SmsIndexRepository.getThreadIdsForFilter(getApplication(), filter)
+            } else {
+                ensureIndexReady(triggerInsightsReload = false)
+            }
+            if (_searchQuery.value.isNotBlank() && _syncState.value.isInitialSyncDone) {
+                _searchHits.value = SmsIndexRepository.searchMessages(
+                    context = getApplication(),
+                    rawQuery = _searchQuery.value,
+                    filter = filter
+                )
+            }
+        }
+    }
+
+    fun rescanIndex() {
+        syncJob?.cancel()
+        syncJob = null
+        runIndexSync(forceReloadInsights = true)
+    }
+
+    fun selectTimeframe(timeframe: InsightsTimeframe) {
+        _insightsTimeframe.value = timeframe
+        if (_syncState.value.isInitialSyncDone) {
+            loadInsights()
+        }
+    }
+
+    fun toggleMuteSender(sender: String, currentlyMuted: Boolean) {
+        viewModelScope.launch {
+            if (currentlyMuted) {
+                SmsIndexRepository.unmuteSender(getApplication(), sender)
+            } else {
+                SmsIndexRepository.muteSender(getApplication(), sender)
+            }
+            loadInsights()
+        }
+    }
+
+    fun openMerchantDrillDown(merchant: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        launchDrillDown(title = merchant, subtitle = "Merchant spend") {
+            SmsIndexRepository.getMessagesByMerchant(getApplication(), merchant, since)
+        }
+    }
+
+    fun openRailDrillDown(paymentRail: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        val label = when (paymentRail) {
+            "UPI" -> "UPI Spend"
+            "CC" -> "Credit Card Spend"
+            "DC" -> "Debit Card Spend"
+            "NETBANKING" -> "Bank Transfer Spend"
+            else -> "Other Spend"
+        }
+        launchDrillDown(title = label, subtitle = _insightsTimeframe.value.label) {
+            SmsIndexRepository.getMessagesByRail(getApplication(), paymentRail, since)
+        }
+    }
+
+    fun openTxnTypeDrillDown(txnType: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        val title = if (txnType == "CREDIT") "Total Credits" else "Total Debits"
+        launchDrillDown(title = title, subtitle = _insightsTimeframe.value.label) {
+            SmsIndexRepository.getMessagesByTxnType(getApplication(), txnType, since)
+        }
+    }
+
+    fun openTraiCategoryDrillDown(code: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        val title = when (code) {
+            "P" -> "Promotional (-P)"
+            "T" -> "Transactional (-T)"
+            "S" -> "Service (-S)"
+            "G" -> "Government (-G)"
+            else -> "Category $code"
+        }
+        launchDrillDown(title = title, subtitle = _insightsTimeframe.value.label) {
+            SmsIndexRepository.getMessagesByTraiCategory(getApplication(), code, since)
+        }
+    }
+
+    fun openSenderDrillDown(sender: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        launchDrillDown(title = sender, subtitle = "Messages from sender") {
+            SmsIndexRepository.getMessagesBySender(getApplication(), sender, since)
+        }
+    }
+
+    fun openRecurringDrillDown(title: String) {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        launchDrillDown(title = title, subtitle = "Recurring & bill messages") {
+            SmsIndexRepository.getMessagesByRecurringTitle(getApplication(), title, since)
+        }
+    }
+
+    fun closeDrillDown() {
+        drillDownJob?.cancel()
+        _drillDown.value = null
+    }
+
+    private fun launchDrillDown(
+        title: String,
+        subtitle: String?,
+        loader: suspend () -> List<IndexedSearchHit>
+    ) {
+        drillDownJob?.cancel()
+        _drillDown.value = InsightsDrillDown(title = title, subtitle = subtitle, isLoading = true)
+        drillDownJob = viewModelScope.launch {
+            val hits = loader()
+            _drillDown.value = InsightsDrillDown(
+                title = title,
+                subtitle = subtitle,
+                isLoading = false,
+                hits = hits
+            )
+        }
+    }
+
+    private fun ensureIndexReady(triggerInsightsReload: Boolean) {
+        if (syncJob?.isActive == true) return
+        viewModelScope.launch {
+            val alreadyDone = SmsIndexRepository.isInitialSyncDone(getApplication())
+            if (alreadyDone) {
+                _syncState.value = _syncState.value.copy(isInitialSyncDone = true, isSyncing = false)
+                refreshIndexBackedViewsIfSynced(forceInsights = triggerInsightsReload)
+            } else {
+                runIndexSync(forceReloadInsights = triggerInsightsReload)
+            }
+        }
+    }
+
+    private fun runIndexSync(forceReloadInsights: Boolean) {
+        if (syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
+            _syncState.value = _syncState.value.copy(isSyncing = true, scanned = 0, total = 0)
+            val finalProgress = SmsIndexRepository.syncFromSystemSms(getApplication()) { progress ->
+                _syncState.value = SyncUiState(
+                    isInitialSyncDone = false,
+                    isSyncing = true,
+                    scanned = progress.scanned,
+                    total = progress.total
+                )
+            }
+            _syncState.value = SyncUiState(
+                isInitialSyncDone = true,
+                isSyncing = false,
+                scanned = finalProgress.scanned,
+                total = finalProgress.total
+            )
+            refreshIndexBackedViewsIfSynced(forceInsights = forceReloadInsights)
+        }
+    }
+
+    private fun refreshIndexBackedViewsIfSynced(forceInsights: Boolean = false) {
+        viewModelScope.launch {
+            if (!SmsIndexRepository.isInitialSyncDone(getApplication())) return@launch
+            if (_selectedFilter.value != MessageCategoryFilter.ALL) {
+                _filteredThreadIds.value = SmsIndexRepository.getThreadIdsForFilter(
+                    getApplication(),
+                    _selectedFilter.value
+                )
+            }
+            if (_searchQuery.value.isNotBlank()) {
+                _searchHits.value = SmsIndexRepository.searchMessages(
+                    context = getApplication(),
+                    rawQuery = _searchQuery.value,
+                    filter = _selectedFilter.value
+                )
+            }
+            if (_selectedTab.value == MainTab.INSIGHTS || forceInsights) {
+                loadInsights()
+            }
+        }
+    }
+
+    private fun loadInsights() {
+        insightsLoadJob?.cancel()
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        _insightsState.value = _insightsState.value.copy(isLoading = true)
+        insightsLoadJob = viewModelScope.launch {
+            val spend = SmsIndexRepository.getSpendOverview(getApplication(), since)
+            val hygiene = SmsIndexRepository.getInboxHygiene(getApplication(), since)
+            val recurring = SmsIndexRepository.getRecurringAndBills(getApplication(), since)
+            _insightsState.value = InsightsUiState(
+                isLoading = false,
+                spendOverview = spend,
+                inboxHygiene = hygiene,
+                recurringAndBills = recurring
+            )
         }
     }
 

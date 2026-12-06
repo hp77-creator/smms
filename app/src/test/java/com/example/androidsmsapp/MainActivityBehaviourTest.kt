@@ -9,7 +9,9 @@ import android.net.Uri
 import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Telephony
+import java.util.concurrent.TimeUnit
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -19,10 +21,14 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.After
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -46,6 +52,7 @@ class MainActivityBehaviourTest {
     fun setUp() {
         invalidateContactCache()
         app = ApplicationProvider.getApplicationContext()
+        SmsIndexDatabase.resetForTesting(app)
         SmsRepository.clearSnapshot(app)
         smsProvider = FakeSmsProvider()
         contactsProvider = FakeContactsProvider()
@@ -59,6 +66,12 @@ class MainActivityBehaviourTest {
             Manifest.permission.POST_NOTIFICATIONS
         )
         ActiveChatTracker.setActiveThread(null)
+    }
+
+    @After
+    fun tearDown() {
+        ActiveChatTracker.setActiveThread(null)
+        SmsIndexDatabase.resetForTesting(app)
     }
 
     @Test
@@ -255,6 +268,169 @@ class MainActivityBehaviourTest {
             }
             composeRule.onNodeWithText("Bob").assertIsDisplayed()
             composeRule.onNodeWithText("On my way").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun messagesTab_searchAndQuickFilterChips_workAndKeepColdLaunchFast() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        val now = System.currentTimeMillis()
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 500.00 debited via UPI to swiggy@icici.",
+            date = now - 3000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        smsProvider.seedMessage(
+            "JD-ICICIB-T",
+            "123456 is your OTP for login. Do not share.",
+            date = now - 2000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 20L
+        )
+        smsProvider.seedMessage(
+            "AX-MYNTRA-P",
+            "Flat 50% off festive sale today!",
+            date = now - 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 30L
+        )
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("AD-HDFCBK-S").fetchSemanticsNodes().isNotEmpty()
+            }
+            // Cold launch must not touch or create the analytics index DB
+            assertFalse(app.getDatabasePath(SmsIndexDatabase.DATABASE_NAME).exists())
+
+            composeRule.onNodeWithText("Messages").assertIsDisplayed()
+            composeRule.onNodeWithText("Insights").assertIsDisplayed()
+            composeRule.onNodeWithText("All").assertIsDisplayed()
+            composeRule.onNodeWithText("Transactions").assertIsDisplayed()
+            composeRule.onNodeWithText("OTPs").assertIsDisplayed()
+            composeRule.onNodeWithText("Promos").assertIsDisplayed()
+
+            // Filter by OTPs -> triggers background index sync and isolates OTP thread
+            composeRule.onNodeWithText("OTPs").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("AX-MYNTRA-P").fetchSemanticsNodes().none { it.layoutInfo.isPlaced } &&
+                    composeRule.onAllNodesWithText("JD-ICICIB-T").fetchSemanticsNodes().any { it.layoutInfo.isPlaced }
+            }
+            composeRule.onNodeWithText("JD-ICICIB-T").assertIsDisplayed()
+            assertTrue(
+                composeRule.onAllNodesWithText("AX-MYNTRA-P")
+                    .fetchSemanticsNodes()
+                    .none { it.layoutInfo.isPlaced }
+            )
+
+            // Switch back to All and run FTS4 search
+            composeRule.onNodeWithText("All").performClick()
+            composeRule.onNodeWithText("Search messages").performTextInput("swiggy")
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("AD-HDFCBK-S").fetchSemanticsNodes().any { it.layoutInfo.isPlaced } &&
+                    composeRule.onAllNodesWithText("AX-MYNTRA-P").fetchSemanticsNodes().none { it.layoutInfo.isPlaced }
+            }
+            composeRule.onNodeWithText("AD-HDFCBK-S").assertIsDisplayed()
+            assertTrue(
+                composeRule.onAllNodesWithText("AX-MYNTRA-P")
+                    .fetchSemanticsNodes()
+                    .none { it.layoutInfo.isPlaced }
+            )
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h915dp")
+    fun insightsTab_firstVisitSyncsShowsDashboardMuteAndDrillDown() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        val now = System.currentTimeMillis()
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 500.00 debited via UPI to swiggy@icici.",
+            date = now - 3000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        smsProvider.seedMessage(
+            "AD-SBIINB-S",
+            "SBI Credit Card XX4321 statement generated. Total amount due Rs. 12,000.00 due on 25-Dec-2026.",
+            date = now - 2000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 20L
+        )
+        smsProvider.seedMessage(
+            "AX-MYNTRA-P",
+            "Big winter sale! 50% off today.",
+            date = now - 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 30L
+        )
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Insights").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Navigate to Insights tab -> triggers local sync & shows dashboard cards
+            composeRule.onNodeWithText("Insights").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Spend Overview").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Swiggy").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeRule.onNodeWithText("This Month").assertIsDisplayed()
+            composeRule.onNodeWithText("Last 3 Months").assertIsDisplayed()
+            composeRule.onNodeWithText("All Time").assertIsDisplayed()
+            composeRule.onNodeWithText("Spend Overview").assertIsDisplayed()
+
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Swiggy"))
+            composeRule.onNodeWithText("Swiggy").assertIsDisplayed()
+
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("AX-MYNTRA-P"))
+            composeRule.onNodeWithText("Inbox Hygiene").assertIsDisplayed()
+            composeRule.onNodeWithText("AX-MYNTRA-P").assertIsDisplayed()
+
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Recurring & Bills"))
+            composeRule.onNodeWithText("Recurring & Bills").assertIsDisplayed()
+
+            // One-tap Mute spammer
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Mute"))
+            composeRule.onNodeWithText("Mute").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("Muted").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Muted").assertIsDisplayed()
+
+            // Click merchant for drill-down view and verify underlying SMS appears
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Swiggy"))
+            composeRule.onNodeWithText("Swiggy").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Merchant spend").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Rs. 500.00 debited via UPI to swiggy@icici.")
+                        .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Rs. 500.00 debited via UPI to swiggy@icici.").assertIsDisplayed()
+
+            // Navigate back from drill-down
+            composeRule.onNodeWithContentDescription("Back").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Spend Overview").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Spend Overview").assertIsDisplayed()
         }
     }
 }
