@@ -260,4 +260,29 @@ class SmsIndexRepositoryTest {
         assertTrue(shadowOf(notificationManager).allNotifications.isEmpty())
         assertEquals(1, SmsIndexRepository.searchMessages(app, "muted").size)
     }
+
+    @Test
+    fun outdatedParserVersion_triggersResyncWhilePreservingMutedSenders() = runTest {
+        smsProvider.seedMessage(
+            "JX-YESBNK-S",
+            "INR 1,151.00 spent on YES BANK Card X5631 @UPI_SWIGGY DINERS 05-12-2026 08:13:19 pm. Avl Lmt INR 253,238.00. SMS BLKCC 5631 to 9840909000 if not you",
+            date = 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        SmsIndexRepository.syncFromSystemSms(app)
+        SmsIndexRepository.muteSender(app, "AX-SPAM-P")
+        assertTrue(SmsIndexRepository.isInitialSyncDone(app))
+
+        // Simulate an older DB synced with parser_version v1
+        SmsIndexDatabase.getInstance(app).writableDatabase.delete("sync_state", "key = ?", arrayOf("parser_version"))
+        assertFalse(SmsIndexRepository.isInitialSyncDone(app))
+
+        // Re-syncing updates parser_version and keeps muted_senders intact
+        SmsIndexRepository.syncFromSystemSms(app)
+        assertTrue(SmsIndexRepository.isInitialSyncDone(app))
+        assertTrue(SmsIndexRepository.isSenderMuted(app, "AX-SPAM-P"))
+        val spend = SmsIndexRepository.getSpendOverview(app, sinceTimestampMs = 0L)
+        assertEquals("Swiggy", spend.topMerchants.single().merchant)
+    }
 }

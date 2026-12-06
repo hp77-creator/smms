@@ -90,7 +90,7 @@ object SmsParser {
 
     // Balance / limit phrases to exclude when extracting transaction amount
     private val BALANCE_CONTEXT_REGEX = Regex(
-        "(?:avl\\.?\\s*bal(?:ance)?|available\\s+(?:bal(?:ance)?|limit)|total\\s+bal(?:ance)?|closing\\s+bal(?:ance)?|bal\\s*(?:is|:)|credit\\s+limit)\\s*(?:is|:)?\\s*(?:rs\\.?|inr|₹)?\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?",
+        "(?:avl\\.?\\s*(?:bal(?:ance)?|lmt|limit)|available\\s+(?:bal(?:ance)?|lmt|limit)|total\\s+bal(?:ance)?|closing\\s+bal(?:ance)?|bal\\s*(?:is|:)|credit\\s+limit)\\s*(?:is|:)?\\s*(?:rs\\.?|inr|₹)?\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?",
         RegexOption.IGNORE_CASE
     )
 
@@ -109,7 +109,7 @@ object SmsParser {
     )
 
     private val CARD_LAST4_REGEX = Regex(
-        "(?:card|a/c|acct|account)?\\s*(?:ending(?:\\s+with)?|no\\.?\\s*|xx+|\\*+)\\s*(\\d{4})\\b",
+        "(?:(?:card|a/c|acct|account)\\s*(?:ending(?:\\s+with)?|no\\.?\\s*|x+|\\*+)|(?:ending(?:\\s+with)?|xx+|\\*+))\\s*(\\d{4})\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -118,8 +118,14 @@ object SmsParser {
         RegexOption.IGNORE_CASE
     )
 
+    // Fraud / card-block / dispute disclaimers appended by banks (e.g., "SMS BLKCC 5631 to 9840909000 if not you")
+    private val DISPUTE_FOOTER_REGEX = Regex(
+        "(?:\\bsms\\s+(?:blk\\w*|block\\w*)\\b.*|\\bif\\s+not\\s+(?:you|done)\\b.*|\\bnot\\s+done\\s+by\\s+you\\b.*|\\bto\\s+(?:report|block|dispute)\\b.*|\\bforward\\s+.*\\bto\\s+\\d{4,12}\\b.*|\\bcall\\s+(?:us\\s+)?(?:on|at)?\\s*\\d[\\d\\s-]{4,}.*)$",
+        RegexOption.IGNORE_CASE
+    )
+
     private val MERCHANT_PHRASE_REGEX = Regex(
-        "(?:\\bat\\b|\\bto\\b|\\btowards\\b|\\binfo[:\\s]+|\\bmerchant[:\\s]+|\\bpaid\\s+to\\b|\\btransfer\\s+to\\b)\\s+([A-Za-z0-9][A-Za-z0-9 &._*/@-]{1,40}?)(?=\\s+(?:on\\b|via\\b|using\\b|through\\b|ref\\b|utr\\b|avl\\b|bal\\b|not\\s+you\\b|if\\s+not\\b|\\d{2}[-/]\\d{2})|[.,;(]|$)",
+        "(?:(?:\\bat\\b|\\bto\\b|\\btowards\\b|\\binfo[:\\s]*|\\bmerchant[:\\s]*|\\bpaid\\s+to\\b|\\btransfer\\s+to\\b)\\s+|(?:^|\\s)@)([A-Za-z0-9][A-Za-z0-9 &._*/@-]{1,40}?)(?=\\s+(?:on\\b|via\\b|using\\b|through\\b|ref\\b|utr\\b|avl\\b|bal\\b|lmt\\b|not\\s+you\\b|if\\s+not\\b|\\d{2}[-/]\\d{2})|[.,;(]|$)",
         RegexOption.IGNORE_CASE
     )
 
@@ -282,8 +288,8 @@ object SmsParser {
     private fun detectPaymentRail(body: String, vpa: String?): PaymentRail? {
         val lower = body.lowercase(Locale.ROOT)
         return when {
-            vpa != null || Regex("\\bupi\\b", RegexOption.IGNORE_CASE).containsMatchIn(body) -> PaymentRail.UPI
-            lower.contains("credit card") || Regex("\\bcc\\b").containsMatchIn(lower) -> PaymentRail.CC
+            vpa != null || Regex("(?:\\b|@)upi(?:\\b|[_\\-/])", RegexOption.IGNORE_CASE).containsMatchIn(body) -> PaymentRail.UPI
+            lower.contains("credit card") || Regex("\\b(?:cc|blkcc)\\b").containsMatchIn(lower) -> PaymentRail.CC
             lower.contains("debit card") || Regex("\\bdc\\b").containsMatchIn(lower) ||
                 lower.contains("atm") || lower.contains("pos ") -> PaymentRail.DC
             lower.contains("neft") || lower.contains("imps") || lower.contains("rtgs") ||
@@ -331,24 +337,16 @@ object SmsParser {
     }
 
     private fun extractMerchant(body: String, vpa: String?, sender: String): String? {
-        val rawPhrase = MERCHANT_PHRASE_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim()
-        if (!rawPhrase.isNullOrBlank()) {
-            val phraseCandidate = rawPhrase.replace(Regex("^(?:vpa|upi)\\s+", RegexOption.IGNORE_CASE), "").trim()
-            // Skip generic words like "your A/c", "UPI", "a/c XX1234"
-            val lower = phraseCandidate.lowercase(Locale.ROOT)
-            if (
-                phraseCandidate.isNotEmpty() &&
-                !lower.startsWith("your ") &&
-                !lower.startsWith("a/c") &&
-                !lower.startsWith("acct") &&
-                lower != "upi" &&
-                lower != "vpa"
-            ) {
+        val sanitizedBody = DISPUTE_FOOTER_REGEX.replace(body, " ").trim()
+        for (match in MERCHANT_PHRASE_REGEX.findAll(sanitizedBody)) {
+            val rawPhrase = match.groupValues.getOrNull(1)?.trim() ?: continue
+            val phraseCandidate = stripMerchantPrefix(rawPhrase)
+            if (isPlausibleMerchant(phraseCandidate)) {
                 return normalizeMerchant(phraseCandidate)
             }
         }
         if (!vpa.isNullOrBlank()) {
-            val handle = vpa.substringBefore('@')
+            val handle = stripMerchantPrefix(vpa.substringBefore('@'))
             return findCanonicalMerchantAlias(handle) ?: vpa
         }
         // Fallback to A2P sender code (e.g., AD-HDFCBK-S -> HDFCBK)
@@ -357,6 +355,27 @@ object SmsParser {
             return normalizeMerchant(parts[1])
         }
         return null
+    }
+
+    private fun stripMerchantPrefix(raw: String): String =
+        raw.replace(Regex("^(?:@|(?:vpa|upi|imps|neft|rtgs)[_\\-/:\\s]+)+", RegexOption.IGNORE_CASE), "").trim()
+
+    private fun isPlausibleMerchant(candidate: String): Boolean {
+        if (candidate.isEmpty()) return false
+        // Reject pure phone/helpline numbers (e.g. 9840909000, 56767) and masked account/card tokens
+        if (!candidate.any { it.isLetter() }) return false
+        val lower = candidate.lowercase(Locale.ROOT)
+        if (Regex("^[x*]+\\d{4}$").matches(lower)) return false
+        if (
+            lower.startsWith("your ") ||
+            lower.startsWith("a/c") ||
+            lower.startsWith("acct") ||
+            lower.startsWith("card") ||
+            lower in setOf("upi", "vpa", "atm", "bank", "you", "sms")
+        ) {
+            return false
+        }
+        return true
     }
 
     private fun findCanonicalMerchantAlias(text: String): String? {
@@ -375,7 +394,7 @@ object SmsParser {
     }
 
     internal fun normalizeMerchant(raw: String): String {
-        val cleaned = raw
+        val cleaned = stripMerchantPrefix(raw)
             .replace(Regex("[*_]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()

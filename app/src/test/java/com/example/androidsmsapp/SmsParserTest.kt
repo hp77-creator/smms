@@ -171,4 +171,48 @@ class SmsParserTest {
         assertNull(parsed.txnType)
         assertTrue(parsed.needsAiClassification)
     }
+
+    @Test
+    fun parse_yesBankCardAtUpiWithBlockFooter_extractsMerchantInsteadOfReportNumber() {
+        val swiggy = SmsParser.parse(
+            sender = "JX-YESBNK-S",
+            body = "INR 1,151.00 spent on YES BANK Card X5631 @UPI_SWIGGY DINERS 05-12-2026 08:13:19 pm. Avl Lmt INR 253,238.00. SMS BLKCC 5631 to 9840909000 if not you"
+        )
+        assertEquals("DEBIT", swiggy.txnType)
+        assertEquals(115100L, swiggy.amountPaise)
+        assertEquals("UPI", swiggy.paymentRail)
+        assertEquals("Swiggy", swiggy.merchant)
+        assertTrue(swiggy.metadataJson!!.contains("\"cardLast4\":\"5631\""))
+        assertTrue(swiggy.metadataJson!!.contains("\"avlBalPaise\":25323800"))
+
+        val blinkit = SmsParser.parse(
+            sender = "JX-YESBNK-S",
+            body = "INR 1,513.00 spent on YES BANK Card X5631 @UPI_BLINKIT 05-12-2026 03:59:37 pm. Avl Lmt INR 254,837.00. SMS BLKCC 5631 to 9840909000 if not you"
+        )
+        assertEquals("Blinkit", blinkit.merchant)
+
+        val kiosk = SmsParser.parse(
+            sender = "JK-YESBNK-S",
+            body = "INR 361.00 spent on YES BANK Card X5631 @UPI_BT HSR KIOSK 05-12-2026 01:56:21 pm. Avl Lmt INR 256,520.00. SMS BLKCC 5631 to 9840909000 if not you"
+        )
+        assertEquals("BT HSR Kiosk", kiosk.merchant)
+
+        val zepto = SmsParser.parse(
+            sender = "AX-YESBNK-S",
+            body = "INR 694.00 spent on YES BANK Card X5631 @UPI_ZEPTO 04-12-2026 07:24:34 pm. Avl Lmt INR 259,022.00. SMS BLKCC 5631 to 9840909000 if not you"
+        )
+        assertEquals("Zepto", zepto.merchant)
+    }
+
+    @Test
+    fun parse_reportPhoneNumberWithoutExplicitMerchant_neverTagsPhoneAsMerchant() {
+        val parsed = SmsParser.parse(
+            sender = "AD-HDFCBK-S",
+            body = "INR 500.00 debited from A/c XX1234. SMS BLOCK 1234 to 9840909000 if not you"
+        )
+
+        assertEquals("DEBIT", parsed.txnType)
+        assertEquals(50000L, parsed.amountPaise)
+        assertEquals("Hdfcbk", parsed.merchant)
+    }
 }

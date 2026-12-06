@@ -93,17 +93,26 @@ object SmsIndexRepository {
 
     private const val SYNC_BATCH_SIZE = 500
     private const val KEY_INITIAL_SYNC_DONE = "initial_sync_done"
+    private const val KEY_PARSER_VERSION = "parser_version"
+    private const val CURRENT_PARSER_VERSION = "2"
     private val FTS_TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{Nd}_]+")
 
     suspend fun isInitialSyncDone(context: Context): Boolean = withContext(Dispatchers.IO) {
         val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
         if (!dbFile.exists()) return@withContext false
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
-        db.rawQuery(
+        val synced = db.rawQuery(
             "SELECT value FROM sync_state WHERE key = ?",
             arrayOf(KEY_INITIAL_SYNC_DONE)
         ).use { cursor ->
             cursor.moveToFirst() && cursor.getString(0) == "1"
+        }
+        if (!synced) return@withContext false
+        db.rawQuery(
+            "SELECT value FROM sync_state WHERE key = ?",
+            arrayOf(KEY_PARSER_VERSION)
+        ).use { cursor ->
+            cursor.moveToFirst() && cursor.getString(0) == CURRENT_PARSER_VERSION
         }
     }
 
@@ -214,6 +223,12 @@ object SmsIndexRepository {
             put("value", "1")
         }
         db.insertWithOnConflict("sync_state", null, syncValues, SQLiteDatabase.CONFLICT_REPLACE)
+
+        val versionValues = ContentValues().apply {
+            put("key", KEY_PARSER_VERSION)
+            put("value", CURRENT_PARSER_VERSION)
+        }
+        db.insertWithOnConflict("sync_state", null, versionValues, SQLiteDatabase.CONFLICT_REPLACE)
 
         SyncProgress(scanned, total)
     }
