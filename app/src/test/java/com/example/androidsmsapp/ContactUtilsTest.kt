@@ -118,4 +118,32 @@ class ContactUtilsTest {
         invalidateContactCache()
         assertEquals("Alice Updated", getContactName(app, "+15551234567"))
     }
+
+    @Test
+    fun preloadContactNames_skipsPhoneLookupForUnknownAndShortCodeSenders() {
+        contactsProvider.addContact("1", "Alice", "+15551112222")
+        shadowOf(app).grantPermissions(Manifest.permission.READ_CONTACTS)
+
+        val names = preloadContactNames(
+            app,
+            listOf("+15551112222", "AX-HDFCBK", "+15559990000", "56767")
+        )
+
+        assertEquals("Alice", names["+15551112222"])
+        assertEquals("AX-HDFCBK", names["AX-HDFCBK"])
+        assertEquals("+15559990000", names["+15559990000"])
+        assertEquals("56767", names["56767"])
+        assertEquals(0, contactsProvider.phoneLookupQueryCount)
+    }
+
+    @Test
+    fun preloadContactNames_matchesLocalContactAgainstInternationalNumberWithoutPhoneLookup() {
+        contactsProvider.addContact("1", "Alice", "9876543210")
+        shadowOf(app).grantPermissions(Manifest.permission.READ_CONTACTS)
+
+        val names = preloadContactNames(app, listOf("+919876543210"))
+
+        assertEquals("Alice", names["+919876543210"])
+        assertEquals(0, contactsProvider.phoneLookupQueryCount)
+    }
 }

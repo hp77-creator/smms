@@ -15,9 +15,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -38,9 +41,14 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalPermissionsApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        NotificationHelper.ensureNotificationChannel(this)
         checkDefaultSmsApp()
         handleDeepLinkIntent(intent)
+        if (isDefaultSmsApp) {
+            viewModel.startObserving()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            NotificationHelper.ensureNotificationChannel(this@MainActivity)
+        }
 
         setContent {
             MaterialTheme {

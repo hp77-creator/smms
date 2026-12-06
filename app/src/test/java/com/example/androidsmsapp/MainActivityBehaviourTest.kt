@@ -37,6 +37,7 @@ class MainActivityBehaviourTest {
     fun setUp() {
         invalidateContactCache()
         app = ApplicationProvider.getApplicationContext()
+        SmsRepository.clearSnapshot(app)
         smsProvider = FakeSmsProvider()
         contactsProvider = FakeContactsProvider()
         ShadowContentResolver.registerProviderInternal("sms", smsProvider)

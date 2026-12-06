@@ -34,7 +34,12 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
     }
 
     LaunchedEffect(refreshTrigger) {
-        conversations = SmsRepository.loadConversations(context)
+        SmsRepository.loadConversationsProgressive(
+            context = context,
+            includeCachedSnapshot = false
+        ).collect { list ->
+            conversations = list
+        }
     }
 
     ConversationListScreen(
