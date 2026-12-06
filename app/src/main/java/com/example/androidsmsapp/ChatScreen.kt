@@ -90,6 +90,8 @@ fun ChatScreen(
     contactName: String,
     messages: List<ChatMessage>,
     hasMoreMessages: Boolean,
+    initialDraft: String = "",
+    onDraftConsumed: () -> Unit = {},
     onLoadMore: () -> Unit,
     onSendMessage: (String) -> Unit,
     onDeleteMessage: (Long) -> Unit,
@@ -97,6 +99,13 @@ fun ChatScreen(
 ) {
     var messageText by remember { mutableStateOf("") }
     var messageToDelete by remember { mutableStateOf<ChatMessage?>(null) }
+
+    LaunchedEffect(initialDraft) {
+        if (initialDraft.isNotEmpty()) {
+            messageText = initialDraft
+            onDraftConsumed()
+        }
+    }
 
     BackHandler { onBack() }
 
