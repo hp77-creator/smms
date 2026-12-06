@@ -2,10 +2,12 @@ package com.example.androidsmsapp
 
 import android.Manifest
 import android.app.Application
+import android.content.ClipboardManager
 import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
@@ -363,5 +365,75 @@ class AppBehaviourTest {
 
         composeRule.onNodeWithContentDescription("Close search").performClick()
         composeRule.onNodeWithText("Alice").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreen_urlSafetyDialogOtpCopyMessageCopyAndDualSimSwitch_work() {
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        var sentSimId: Int? = null
+        var selectedSimId: Int? = 101
+        val sims = listOf(
+            SmsSimInfo(subscriptionId = 101, slotIndex = 0, displayName = "SIM 1", carrierName = "Jio"),
+            SmsSimInfo(subscriptionId = 202, slotIndex = 1, displayName = "SIM 2", carrierName = "Airtel")
+        )
+        val messages = listOf(
+            ChatMessage(
+                id = 1L,
+                body = "482910 is your OTP. Verify at http://bit.ly/demo-link",
+                isMe = false,
+                timestamp = 2000L,
+                formattedTime = "10:00 AM"
+            )
+        )
+
+        composeRule.setContent {
+            var currentSim by remember { mutableStateOf(selectedSimId) }
+            ChatScreen(
+                contactName = "+919876543210",
+                address = "+919876543210",
+                messages = messages,
+                hasMoreMessages = false,
+                availableSims = sims,
+                selectedSubscriptionId = currentSim,
+                onSimSelected = {
+                    currentSim = it
+                    selectedSimId = it
+                },
+                onLoadMore = {},
+                onSendMessage = { sentSimId = currentSim },
+                onDeleteMessage = {},
+                onBack = {}
+            )
+        }
+
+        // TopBar dialable Call and unsaved Add contact icons appear
+        composeRule.onNodeWithContentDescription("Call").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Add contact").assertIsDisplayed()
+
+        // One-tap OTP copy chip
+        composeRule.onNodeWithText("Copy OTP 482910").performClick()
+        assertEquals("482910", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+
+        // URL chip opens safety dialog with destination & warnings
+        composeRule.onNodeWithText("Link · bit.ly").performClick()
+        composeRule.onNodeWithText("Check Link Before Opening").assertIsDisplayed()
+        composeRule.onNodeWithText("Destination: bit.ly").assertIsDisplayed()
+        composeRule.onNodeWithText("Warning: Shortened URL hides the final website.").assertIsDisplayed()
+        composeRule.onNodeWithText("Warning: Unencrypted HTTP link.").assertIsDisplayed()
+        composeRule.onNodeWithText("Copy Link").performClick()
+        assertEquals("http://bit.ly/demo-link", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+
+        // Long-press bubble offers Copy message text & Delete Message
+        composeRule.onNodeWithText("482910 is your OTP.", substring = true).performTouchInput { longClick() }
+        composeRule.onNodeWithText("Copy message text").performClick()
+        assertEquals("482910 is your OTP. Verify at http://bit.ly/demo-link", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+
+        // Dual-SIM switcher cycles SIM 1 -> SIM 2 when sending
+        composeRule.onNodeWithText("SIM 1").performClick()
+        composeRule.onNodeWithText("SIM 2").assertIsDisplayed()
+        composeRule.onNodeWithText("Type a message").performTextInput("Hello from SIM 2")
+        composeRule.onNodeWithContentDescription("Send").performClick()
+        assertEquals(202, selectedSimId)
+        assertEquals(202, sentSimId)
     }
 }

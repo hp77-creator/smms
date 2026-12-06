@@ -285,4 +285,72 @@ class SmsIndexRepositoryTest {
         val spend = SmsIndexRepository.getSpendOverview(app, sinceTimestampMs = 0L)
         assertEquals("Swiggy", spend.topMerchants.single().merchant)
     }
+
+    @Test
+    fun hygieneCleanup_previousPeriodTrendAndCsvExport_workTogether() = runTest {
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 500.00 debited via UPI to swiggy@icici.",
+            date = 200_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 1L
+        )
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 250.00 debited via UPI to zomato@icici.",
+            date = 100_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 1L
+        )
+        smsProvider.seedMessage(
+            "AD-HDFCBK-T",
+            "111222 is your OTP for login.",
+            date = 50_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 2L
+        )
+        smsProvider.seedMessage(
+            "AD-HDFCBK-T",
+            "333444 is your OTP for login.",
+            date = 300_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 2L
+        )
+        smsProvider.seedMessage(
+            "AX-MYNTRA-P",
+            "Flat 50% off sale!",
+            date = 150_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 3L
+        )
+
+        SmsIndexRepository.syncFromSystemSms(app)
+        SmsIndexRepository.muteSender(app, "AX-MYNTRA-P")
+
+        val spend = SmsIndexRepository.getSpendOverview(
+            context = app,
+            sinceTimestampMs = 150_000L,
+            previousSinceTimestampMs = 50_000L
+        )
+        assertEquals(50000L, spend.totalDebitPaise)
+        assertEquals(25000L, spend.previousPeriodDebitPaise)
+
+        val csvFile = SmsIndexRepository.exportTransactionsCsv(app, sinceTimestampMs = 0L)
+        val csvContent = csvFile.readText()
+        assertTrue(csvContent.contains("Date,Sender,Type,Amount_INR,Rail,Merchant,Message"))
+        assertTrue(csvContent.contains("500.00"))
+        assertTrue(csvContent.contains("Swiggy"))
+
+        val cleanupBefore = SmsIndexRepository.getCleanupSummary(app, otpCutoffMs = 200_000L)
+        assertEquals(1, cleanupBefore.expiredOtpCount)
+        assertEquals(1, cleanupBefore.mutedPromoCount)
+
+        assertEquals(1, SmsIndexRepository.deleteExpiredOtps(app, otpCutoffMs = 200_000L))
+        assertEquals(1, SmsIndexRepository.deleteMutedSenderPromos(app))
+
+        val cleanupAfter = SmsIndexRepository.getCleanupSummary(app, otpCutoffMs = 200_000L)
+        assertEquals(0, cleanupAfter.expiredOtpCount)
+        assertEquals(0, cleanupAfter.mutedPromoCount)
+        assertEquals(3, smsProvider.allMessages().size)
+    }
 }

@@ -1,8 +1,12 @@
 package com.example.androidsmsapp
 
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.RemoteInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +30,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_MARK_READ = "com.example.androidsmsapp.ACTION_MARK_READ"
         const val ACTION_DIRECT_REPLY = "com.example.androidsmsapp.ACTION_DIRECT_REPLY"
+        const val ACTION_COPY_OTP = "com.example.androidsmsapp.ACTION_COPY_OTP"
 
         internal suspend fun handleAction(context: Context, intent: Intent) {
             val threadId = intent.getLongExtra(NotificationHelper.EXTRA_THREAD_ID, -1L)
@@ -33,6 +38,23 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
             when (intent.action) {
                 ACTION_MARK_READ -> {
+                    SmsRepository.markThreadAsRead(context, threadId)
+                    NotificationHelper.cancelThreadNotification(context, threadId)
+                }
+                ACTION_COPY_OTP -> {
+                    val otpCode = intent.getStringExtra(NotificationHelper.EXTRA_OTP_CODE).orEmpty()
+                    if (otpCode.isNotEmpty()) {
+                        val copyBlock = {
+                            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otpCode))
+                            Unit
+                        }
+                        if (Looper.myLooper() != null) {
+                            copyBlock()
+                        } else {
+                            Handler(Looper.getMainLooper()).post { copyBlock() }
+                        }
+                    }
                     SmsRepository.markThreadAsRead(context, threadId)
                     NotificationHelper.cancelThreadNotification(context, threadId)
                 }

@@ -20,6 +20,7 @@ object NotificationHelper {
     const val CHANNEL_ID = "incoming_sms"
     const val EXTRA_THREAD_ID = "extra_thread_id"
     const val EXTRA_ADDRESS = "extra_address"
+    const val EXTRA_OTP_CODE = "extra_otp_code"
     const val KEY_TEXT_REPLY = "key_text_reply"
 
     fun notificationIdForThread(threadId: Long): Int = threadId.toInt()
@@ -60,7 +61,8 @@ object NotificationHelper {
         senderName: String,
         messageBody: String,
         timestamp: Long,
-        recentUnreadMessages: List<ChatMessage> = emptyList()
+        recentUnreadMessages: List<ChatMessage> = emptyList(),
+        otpCode: String? = null
     ) {
         ensureNotificationChannel(context)
         if (!canPostNotifications(context)) return
@@ -148,6 +150,27 @@ object NotificationHelper {
             .setContentIntent(contentPendingIntent)
             .addAction(replyAction)
             .addAction(markReadAction)
+            .apply {
+                if (!otpCode.isNullOrBlank()) {
+                    val copyOtpIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+                        action = NotificationActionReceiver.ACTION_COPY_OTP
+                        putExtra(EXTRA_THREAD_ID, threadId)
+                        putExtra(EXTRA_OTP_CODE, otpCode)
+                    }
+                    val copyOtpPendingIntent = PendingIntent.getBroadcast(
+                        context,
+                        notificationId,
+                        copyOtpIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val copyOtpAction = NotificationCompat.Action.Builder(
+                        R.drawable.ic_sms_notification,
+                        "Copy $otpCode",
+                        copyOtpPendingIntent
+                    ).build()
+                    addAction(copyOtpAction)
+                }
+            }
             .build()
 
         NotificationManagerCompat.from(context).notify(notificationId, notification)

@@ -11,6 +11,7 @@
     <!-- Additional permissions often needed -->
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
 
     <uses-feature android:name="android.hardware.telephony" android:required="true" />
 
@@ -84,10 +85,20 @@
             </intent-filter>
         </service>
 
-        <!-- Handles Mark-as-Read and Direct-Reply notification actions -->
+        <!-- Handles Mark-as-Read, Copy-OTP, and Direct-Reply notification actions -->
         <receiver
             android:name=".NotificationActionReceiver"
             android:exported="false" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

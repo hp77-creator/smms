@@ -13,8 +13,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,14 +43,25 @@ fun InsightsScreen(
     onTraiCategoryClick: (String) -> Unit,
     onSenderClick: (String) -> Unit,
     onToggleMuteSender: (String, Boolean) -> Unit,
-    onRecurringClick: (String) -> Unit
+    onRecurringClick: (String) -> Unit,
+    onExportCsv: () -> Unit = {},
+    onCleanExpiredOtps: () -> Unit = {},
+    onCleanMutedPromos: () -> Unit = {}
 ) {
+    var pendingCleanupAction by remember { mutableStateOf<CleanupConfirmationType?>(null) }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Insights") },
                 actions = {
                     if (syncState.isInitialSyncDone && !syncState.isSyncing) {
+                        IconButton(onClick = onExportCsv) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = "Export CSV"
+                            )
+                        }
                         IconButton(onClick = onRescan) {
                             Icon(
                                 imageVector = Icons.Filled.Refresh,
@@ -120,9 +136,16 @@ fun InsightsScreen(
                 item(key = "inbox_hygiene") {
                     InboxHygieneCard(
                         hygiene = insightsState.inboxHygiene,
+                        cleanupSummary = insightsState.cleanupSummary,
                         onTraiCategoryClick = onTraiCategoryClick,
                         onSenderClick = onSenderClick,
-                        onToggleMuteSender = onToggleMuteSender
+                        onToggleMuteSender = onToggleMuteSender,
+                        onRequestCleanExpiredOtps = {
+                            pendingCleanupAction = CleanupConfirmationType.EXPIRED_OTPS
+                        },
+                        onRequestCleanMutedPromos = {
+                            pendingCleanupAction = CleanupConfirmationType.MUTED_PROMOS
+                        }
                     )
                 }
 
@@ -134,7 +157,53 @@ fun InsightsScreen(
                 }
             }
         }
+
+        if (pendingCleanupAction != null) {
+            val action = pendingCleanupAction!!
+            val count = if (action == CleanupConfirmationType.EXPIRED_OTPS) {
+                insightsState.cleanupSummary.expiredOtpCount
+            } else {
+                insightsState.cleanupSummary.mutedPromoCount
+            }
+            val title = if (action == CleanupConfirmationType.EXPIRED_OTPS) {
+                "Delete Expired OTPs"
+            } else {
+                "Delete Muted Promos"
+            }
+            val message = if (action == CleanupConfirmationType.EXPIRED_OTPS) {
+                "Delete $count OTP ${if (count == 1) "message" else "messages"} older than 24 hours? This removes them from your SMS inbox."
+            } else {
+                "Delete $count promotional ${if (count == 1) "message" else "messages"} from muted senders?"
+            }
+            AlertDialog(
+                onDismissRequest = { pendingCleanupAction = null },
+                title = { Text(title) },
+                text = { Text(message) },
+                confirmButton = {
+                    Button(onClick = {
+                        pendingCleanupAction = null
+                        if (action == CleanupConfirmationType.EXPIRED_OTPS) {
+                            onCleanExpiredOtps()
+                        } else {
+                            onCleanMutedPromos()
+                        }
+                    }) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingCleanupAction = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
     }
+}
+
+private enum class CleanupConfirmationType {
+    EXPIRED_OTPS,
+    MUTED_PROMOS
 }
 
 @Composable
@@ -260,6 +329,22 @@ private fun SpendOverviewCard(
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
+                        val prevDebit = spend.previousPeriodDebitPaise
+                        if (prevDebit != null) {
+                            val trendText = formatTrendLabel(spend.totalDebitPaise, prevDebit)
+                            if (trendText != null) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = trendText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (spend.totalDebitPaise > prevDebit) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
                 Surface(
@@ -390,12 +475,16 @@ private fun SpendOverviewCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InboxHygieneCard(
     hygiene: InboxHygiene,
+    cleanupSummary: HygieneCleanupSummary,
     onTraiCategoryClick: (String) -> Unit,
     onSenderClick: (String) -> Unit,
-    onToggleMuteSender: (String, Boolean) -> Unit
+    onToggleMuteSender: (String, Boolean) -> Unit,
+    onRequestCleanExpiredOtps: () -> Unit,
+    onRequestCleanMutedPromos: () -> Unit
 ) {
     val totalCategorized = hygiene.promoCount + hygiene.transactionalCount + hygiene.serviceCount + hygiene.govtCount
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -407,7 +496,11 @@ private fun InboxHygieneCard(
             )
             Spacer(modifier = Modifier.height(10.dp))
 
-            if (totalCategorized == 0 && hygiene.topSpammers.isEmpty()) {
+            if (totalCategorized == 0 &&
+                hygiene.topSpammers.isEmpty() &&
+                cleanupSummary.expiredOtpCount == 0 &&
+                cleanupSummary.mutedPromoCount == 0
+            ) {
                 Text(
                     text = "No TRAI-categorized promotional or service messages in this period.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -535,6 +628,26 @@ private fun InboxHygieneCard(
                                 ) {
                                     Text("Mute")
                                 }
+                            }
+                        }
+                    }
+                }
+
+                if (cleanupSummary.expiredOtpCount > 0 || cleanupSummary.mutedPromoCount > 0) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (cleanupSummary.expiredOtpCount > 0) {
+                            OutlinedButton(onClick = onRequestCleanExpiredOtps) {
+                                Text("Clean ${cleanupSummary.expiredOtpCount} expired OTPs")
+                            }
+                        }
+                        if (cleanupSummary.mutedPromoCount > 0) {
+                            OutlinedButton(onClick = onRequestCleanMutedPromos) {
+                                Text("Delete ${cleanupSummary.mutedPromoCount} muted promos")
                             }
                         }
                     }
@@ -750,6 +863,19 @@ fun InsightsDrillDownScreen(
                 }
             }
         }
+    }
+}
+
+private fun formatTrendLabel(currentDebitPaise: Long, previousDebitPaise: Long): String? {
+    if (previousDebitPaise <= 0L) {
+        return if (currentDebitPaise > 0L) "No spend in prev period" else null
+    }
+    val pct = (((currentDebitPaise - previousDebitPaise).toDouble() / previousDebitPaise.toDouble()) * 100.0)
+        .let { kotlin.math.round(it).toInt() }
+    return when {
+        pct > 0 -> "+$pct% vs prev"
+        pct < 0 -> "$pct% vs prev"
+        else -> "0% vs prev"
     }
 }
 

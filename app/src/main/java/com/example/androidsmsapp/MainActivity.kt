@@ -111,6 +111,10 @@ class MainActivity : ComponentActivity() {
                         val contactName by viewModel.currentContactName.collectAsState()
                         val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
                         val pendingDraftText by viewModel.pendingDraftText.collectAsState()
+                        val availableSims by viewModel.availableSims.collectAsState()
+                        val selectedSubscriptionId by viewModel.selectedSubscriptionId.collectAsState()
+                        val isCurrentSenderMuted by viewModel.isCurrentSenderMuted.collectAsState()
+                        val uiScope = rememberCoroutineScope()
 
                         val bottomNavBar: @Composable () -> Unit = {
                             NavigationBar {
@@ -159,10 +163,16 @@ class MainActivity : ComponentActivity() {
                                 chat != null -> {
                                     ChatScreen(
                                         contactName = contactName,
+                                        address = chat.address,
                                         messages = messages,
                                         hasMoreMessages = hasMoreMessages,
                                         initialDraft = pendingDraftText,
                                         onDraftConsumed = { viewModel.clearPendingDraft() },
+                                        availableSims = availableSims,
+                                        selectedSubscriptionId = selectedSubscriptionId,
+                                        onSimSelected = { viewModel.selectSubscriptionId(it) },
+                                        isSenderMuted = isCurrentSenderMuted,
+                                        onToggleMute = { viewModel.toggleMuteCurrentSender() },
                                         onLoadMore = { viewModel.loadMoreMessages() },
                                         onSendMessage = { text -> viewModel.sendMessage(text) },
                                         onDeleteMessage = { msgId -> viewModel.deleteMessage(msgId) },
@@ -194,7 +204,23 @@ class MainActivity : ComponentActivity() {
                                         onToggleMuteSender = { sender, muted ->
                                             viewModel.toggleMuteSender(sender, muted)
                                         },
-                                        onRecurringClick = { viewModel.openRecurringDrillDown(it) }
+                                        onRecurringClick = { viewModel.openRecurringDrillDown(it) },
+                                        onExportCsv = {
+                                            uiScope.launch {
+                                                val uri = viewModel.exportInsightsCsvUri() ?: return@launch
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/csv"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    putExtra(Intent.EXTRA_SUBJECT, "SiftMS Spend Statement")
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                runCatching {
+                                                    startActivity(Intent.createChooser(shareIntent, "Export Spend CSV"))
+                                                }
+                                            }
+                                        },
+                                        onCleanExpiredOtps = { viewModel.cleanExpiredOtps() },
+                                        onCleanMutedPromos = { viewModel.cleanMutedSenderPromos() }
                                     )
                                 }
                                 else -> {

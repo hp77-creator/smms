@@ -56,6 +56,14 @@ object SmsParser {
         RegexOption.IGNORE_CASE
     )
     private val OTP_DIGITS_REGEX = Regex("\\b\\d{4,8}\\b")
+    private val OTP_AFTER_KEYWORD_REGEX = Regex(
+        "\\b(?:otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code|login\\s+code|mpin|passcode|auth\\s+code|pin)\\s*(?:for\\s+[^:\\n]{1,40}?\\s+is|is|[:\\-])\\s*(\\d{4,8})\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val OTP_BEFORE_KEYWORD_REGEX = Regex(
+        "\\b(\\d{4,8})\\s+is\\s+(?:your|the)\\s+(?:otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code|login\\s+code|mpin|passcode|auth\\s+code)\\b",
+        RegexOption.IGNORE_CASE
+    )
 
     private val FAILED_TXN_REGEX = Regex(
         "\\b(?:failed|declined|unsuccessful|rejected|could\\s+not\\s+be\\s+processed|insufficient\\s+(?:funds|balance)|reversed|cancelled|canceled)\\b",
@@ -283,6 +291,21 @@ object SmsParser {
 
     private fun detectOtp(body: String): Boolean {
         return OTP_KEYWORD_REGEX.containsMatchIn(body) && OTP_DIGITS_REGEX.containsMatchIn(body)
+    }
+
+    fun extractOtpCode(sender: String, body: String): String? {
+        if (!detectOtp(body)) return null
+        val cleaned = CURRENCY_AMOUNT_REGEX.replace(body, " ")
+            .let { CARD_LAST4_REGEX.replace(it, " ") }
+
+        OTP_BEFORE_KEYWORD_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { return it }
+        OTP_AFTER_KEYWORD_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { return it }
+
+        val keywordMatch = OTP_KEYWORD_REGEX.find(cleaned) ?: return null
+        val anchor = keywordMatch.range.first
+        return OTP_DIGITS_REGEX.findAll(cleaned)
+            .minByOrNull { kotlin.math.abs(it.range.first - anchor) }
+            ?.value
     }
 
     private fun detectPaymentRail(body: String, vpa: String?): PaymentRail? {

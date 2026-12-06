@@ -1,9 +1,11 @@
 package com.example.androidsmsapp
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.ContactsContract
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,13 +13,27 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +81,7 @@ fun ChatScreen(context: Context, threadId: Long, address: String, onBack: () -> 
 
     ChatScreen(
         contactName = contactName,
+        address = address,
         messages = messages,
         hasMoreMessages = hasMoreMessages,
         onLoadMore = { messageLimit += SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE },
@@ -84,21 +101,40 @@ fun ChatScreen(context: Context, threadId: Long, address: String, onBack: () -> 
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     contactName: String,
+    address: String = "",
     messages: List<ChatMessage>,
     hasMoreMessages: Boolean,
     initialDraft: String = "",
     onDraftConsumed: () -> Unit = {},
+    availableSims: List<SmsSimInfo> = emptyList(),
+    selectedSubscriptionId: Int? = null,
+    onSimSelected: (Int) -> Unit = {},
+    isSenderMuted: Boolean = false,
+    onToggleMute: (() -> Unit)? = null,
     onLoadMore: () -> Unit,
     onSendMessage: (String) -> Unit,
     onDeleteMessage: (Long) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
     var messageText by remember { mutableStateOf("") }
-    var messageToDelete by remember { mutableStateOf<ChatMessage?>(null) }
+    var selectedMessageForActions by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingUrlEntity by remember { mutableStateOf<ParsedLinkEntity?>(null) }
+    var pendingPhoneEntity by remember { mutableStateOf<ParsedLinkEntity?>(null) }
+
+    val dialableThread = remember(address) { SmsTextLinks.isDialableAddress(address) }
+    val unsavedContact = remember(address, contactName, dialableThread) {
+        dialableThread && contactName.isNotBlank() && contactName == address
+    }
+    val senderTrai = remember(address) { SmsParser.extractTraiCategory(address) }
 
     LaunchedEffect(initialDraft) {
         if (initialDraft.isNotEmpty()) {
@@ -110,14 +146,24 @@ fun ChatScreen(
     BackHandler { onBack() }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = contactName,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column {
+                        Text(
+                            text = contactName,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isSenderMuted) {
+                            Text(
+                                text = "Notifications muted",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -126,115 +172,80 @@ fun ChatScreen(
                             contentDescription = "Back"
                         )
                     }
-                }
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .imePadding()
-                .navigationBarsPadding()
-        ) {
-            if (messages.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "No messages yet.\nSay hello to $contactName!",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp),
-                    contentPadding = PaddingValues(vertical = 8.dp),
-                    reverseLayout = true
-                ) {
-                    items(messages, key = { it.id }) { msg ->
-                        val timeString = remember(msg.id, msg.formattedTime) {
-                            msg.formattedTime.ifEmpty { SmsRepository.formatTimestamp(msg.timestamp) }
-                        }
-                        val bubbleShape = if (msg.isMe) {
-                            RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
-                        } else {
-                            RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
-                        }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            horizontalAlignment = if (msg.isMe) Alignment.End else Alignment.Start
-                        ) {
-                            Surface(
-                                shape = bubbleShape,
-                                color = if (msg.isMe) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                contentColor = if (msg.isMe) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier
-                                    .widthIn(max = 280.dp)
-                                    .combinedClickable(
-                                        onClick = {},
-                                        onLongClick = { messageToDelete = msg }
-                                    )
-                            ) {
-                                Text(
-                                    text = msg.body,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = timeString,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                },
+                actions = {
+                    if (dialableThread) {
+                        IconButton(onClick = {
+                            val dialUri = Uri.parse("tel:${Uri.encode(address)}")
+                            runCatching { context.startActivity(Intent(Intent.ACTION_DIAL, dialUri)) }
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Call,
+                                contentDescription = "Call"
                             )
                         }
                     }
-
-                    if (hasMoreMessages) {
-                        item(key = "load_more") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                TextButton(onClick = onLoadMore) {
-                                    Text("Load older messages")
-                                }
+                    if (unsavedContact) {
+                        IconButton(onClick = {
+                            val addIntent = Intent(Intent.ACTION_INSERT).apply {
+                                type = ContactsContract.Contacts.CONTENT_TYPE
+                                putExtra(ContactsContract.Intents.Insert.PHONE, address)
                             }
+                            runCatching { context.startActivity(addIntent) }
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = "Add contact"
+                            )
+                        }
+                    }
+                    if (onToggleMute != null && address.isNotBlank()) {
+                        IconButton(onClick = onToggleMute) {
+                            Icon(
+                                imageVector = Icons.Filled.Notifications,
+                                contentDescription = if (isSenderMuted) "Unmute notifications" else "Mute notifications",
+                                tint = if (isSenderMuted) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
                         }
                     }
                 }
-            }
-
-            Surface(tonalElevation = 2.dp) {
+            )
+        },
+        bottomBar = {
+            Surface(
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .imePadding()
+                    .navigationBarsPadding()
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
+                    if (availableSims.size >= 2) {
+                        val activeIndex = availableSims.indexOfFirst { it.subscriptionId == selectedSubscriptionId }
+                            .takeIf { it >= 0 } ?: 0
+                        val activeSim = availableSims[activeIndex]
+                        FilledTonalButton(
+                            onClick = {
+                                val nextSim = availableSims[(activeIndex + 1) % availableSims.size]
+                                onSimSelected(nextSim.subscriptionId)
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            Text(
+                                text = activeSim.displayName,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = messageText,
                         onValueChange = { messageText = it },
@@ -265,26 +276,390 @@ fun ChatScreen(
                 }
             }
         }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            if (messages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No messages yet.\nSay hello to $contactName!",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    reverseLayout = true
+                ) {
+                    items(messages, key = { it.id }) { msg ->
+                        val timeString = remember(msg.id, msg.formattedTime) {
+                            msg.formattedTime.ifEmpty { SmsRepository.formatTimestamp(msg.timestamp) }
+                        }
+                        val entities = remember(msg.id, msg.body) {
+                            SmsTextLinks.extractEntities(msg.body)
+                        }
+                        val urlEntities = remember(entities) {
+                            entities.filter { it.type == LinkEntityType.URL }
+                        }
+                        val otpCode = remember(msg.id, msg.body, msg.isMe, address) {
+                            if (!msg.isMe) SmsParser.extractOtpCode(address, msg.body) else null
+                        }
+                        val linkColor = if (msg.isMe) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                        val styledBody = remember(msg.id, msg.body, entities, linkColor) {
+                            buildLinkedMessageText(msg.body, entities, linkColor)
+                        }
 
-        if (messageToDelete != null) {
+                        val bubbleShape = if (msg.isMe) {
+                            RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
+                        } else {
+                            RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
+                        }
+
+                        var textLayoutResult by remember(msg.id) { mutableStateOf<TextLayoutResult?>(null) }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = if (msg.isMe) Alignment.End else Alignment.Start
+                        ) {
+                            Surface(
+                                shape = bubbleShape,
+                                color = if (msg.isMe) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                contentColor = if (msg.isMe) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier
+                                    .widthIn(max = 280.dp)
+                                    .pointerInput(msg.id, entities) {
+                                        detectTapGestures(
+                                            onLongPress = {
+                                                selectedMessageForActions = msg
+                                            },
+                                            onTap = { tapOffset ->
+                                                val layout = textLayoutResult ?: return@detectTapGestures
+                                                val charOffset = layout.getOffsetForPosition(tapOffset)
+                                                val tappedUrl = styledBody
+                                                    .getStringAnnotations("URL", charOffset, charOffset)
+                                                    .firstOrNull()
+                                                    ?.item
+                                                    ?.toIntOrNull()
+                                                    ?.let { idx -> entities.getOrNull(idx) }
+                                                if (tappedUrl != null) {
+                                                    pendingUrlEntity = tappedUrl
+                                                    return@detectTapGestures
+                                                }
+                                                val tappedPhone = styledBody
+                                                    .getStringAnnotations("PHONE", charOffset, charOffset)
+                                                    .firstOrNull()
+                                                    ?.item
+                                                    ?.toIntOrNull()
+                                                    ?.let { idx -> entities.getOrNull(idx) }
+                                                if (tappedPhone != null) {
+                                                    pendingPhoneEntity = tappedPhone
+                                                }
+                                            }
+                                        )
+                                    }
+                            ) {
+                                Text(
+                                    text = styledBody,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    onTextLayout = { textLayoutResult = it },
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+
+                            if (otpCode != null || urlEntities.isNotEmpty()) {
+                                FlowRow(
+                                    modifier = Modifier.padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (otpCode != null) {
+                                        SuggestionChip(
+                                            onClick = {
+                                                clipboardManager.setText(AnnotatedString(otpCode))
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("Copied OTP $otpCode")
+                                                }
+                                            },
+                                            label = { Text("Copy OTP $otpCode") }
+                                        )
+                                    }
+                                    urlEntities.forEach { entity ->
+                                        SuggestionChip(
+                                            onClick = { pendingUrlEntity = entity },
+                                            label = {
+                                                Text(
+                                                    text = "Link · ${entity.host ?: entity.displayText}",
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = timeString,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (hasMoreMessages) {
+                        item(key = "load_more") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                TextButton(onClick = onLoadMore) {
+                                    Text("Load older messages")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // URL Safety Confirmation Dialog (Issue #16)
+        if (pendingUrlEntity != null) {
+            val urlEntity = pendingUrlEntity!!
             AlertDialog(
-                onDismissRequest = { messageToDelete = null },
-                title = { Text("Delete Message") },
-                text = { Text("Are you sure you want to delete this message?") },
+                onDismissRequest = { pendingUrlEntity = null },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (urlEntity.isHttpOnly || urlEntity.isShortener) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                        }
+                        Text("Check Link Before Opening")
+                    }
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Destination: ${urlEntity.host ?: urlEntity.target}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (urlEntity.isShortener) {
+                            Text(
+                                text = "Warning: Shortened URL hides the final website.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        if (urlEntity.isHttpOnly) {
+                            Text(
+                                text = "Warning: Unencrypted HTTP link.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        val senderNotice = when (senderTrai) {
+                            "T", "S", "G" -> "Sender uses TRAI -$senderTrai header ($address)."
+                            "P" -> "Sender is marked promotional (-P)."
+                            else -> if (address.isNotBlank()) "Sender: $address" else null
+                        }
+                        if (senderNotice != null) {
+                            Text(
+                                text = senderNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = urlEntity.target,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val targetUrl = urlEntity.target
+                                pendingUrlEntity = null
+                                clipboardManager.setText(AnnotatedString(targetUrl))
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Link copied")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Copy Link")
+                        }
+                    }
+                },
                 confirmButton = {
                     Button(onClick = {
-                        val msgId = messageToDelete!!.id
-                        messageToDelete = null
+                        val targetUrl = urlEntity.target
+                        pendingUrlEntity = null
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                        }
+                    }) {
+                        Text("Open in Browser")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingUrlEntity = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Phone Number Action Dialog
+        if (pendingPhoneEntity != null) {
+            val phoneEntity = pendingPhoneEntity!!
+            AlertDialog(
+                onDismissRequest = { pendingPhoneEntity = null },
+                title = { Text(phoneEntity.displayText) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Choose an action for this phone number.")
+                        OutlinedButton(
+                            onClick = {
+                                val numberText = phoneEntity.target
+                                pendingPhoneEntity = null
+                                clipboardManager.setText(AnnotatedString(numberText))
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Number copied")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Copy Number")
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val dialTarget = phoneEntity.target
+                        pendingPhoneEntity = null
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(dialTarget)}"))
+                            )
+                        }
+                    }) {
+                        Text("Call")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingPhoneEntity = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        // Long-press Message Actions & Delete Dialog
+        if (selectedMessageForActions != null) {
+            val msg = selectedMessageForActions!!
+            AlertDialog(
+                onDismissRequest = { selectedMessageForActions = null },
+                title = { Text("Delete Message") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val textToCopy = msg.body
+                                selectedMessageForActions = null
+                                clipboardManager.setText(AnnotatedString(textToCopy))
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Message copied")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Copy message text")
+                        }
+                        Text(
+                            text = "Are you sure you want to delete this message?",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val msgId = msg.id
+                        selectedMessageForActions = null
                         onDeleteMessage(msgId)
                     }) {
                         Text("Delete")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { messageToDelete = null }) {
+                    TextButton(onClick = { selectedMessageForActions = null }) {
                         Text("Cancel")
                     }
                 }
+            )
+        }
+    }
+}
+
+private fun buildLinkedMessageText(
+    body: String,
+    entities: List<ParsedLinkEntity>,
+    linkColor: Color
+): AnnotatedString {
+    if (entities.isEmpty()) return AnnotatedString(body)
+    return buildAnnotatedString {
+        append(body)
+        entities.forEachIndexed { index, entity ->
+            val tag = if (entity.type == LinkEntityType.URL) "URL" else "PHONE"
+            addStringAnnotation(
+                tag = tag,
+                annotation = index.toString(),
+                start = entity.start,
+                end = entity.end
+            )
+            addStyle(
+                style = SpanStyle(
+                    color = linkColor,
+                    fontWeight = FontWeight.Medium,
+                    textDecoration = TextDecoration.Underline
+                ),
+                start = entity.start,
+                end = entity.end
             )
         }
     }
