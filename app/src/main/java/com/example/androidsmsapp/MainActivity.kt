@@ -19,6 +19,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -94,59 +95,137 @@ class MainActivity : ComponentActivity() {
 
                     if (isDefaultSmsApp) {
                         val activeChat by viewModel.activeChat.collectAsState()
+                        val drillDown by viewModel.drillDown.collectAsState()
+                        val selectedTab by viewModel.selectedTab.collectAsState()
                         val conversations by viewModel.conversations.collectAsState()
                         val scrollPosition by viewModel.scrollPosition.collectAsState()
+                        val searchQuery by viewModel.searchQuery.collectAsState()
+                        val selectedFilter by viewModel.selectedFilter.collectAsState()
+                        val searchHits by viewModel.searchHits.collectAsState()
+                        val filteredThreadIds by viewModel.filteredThreadIds.collectAsState()
+                        val syncState by viewModel.syncState.collectAsState()
+                        val insightsTimeframe by viewModel.insightsTimeframe.collectAsState()
+                        val insightsState by viewModel.insightsState.collectAsState()
                         val messages by viewModel.messages.collectAsState()
                         val contactName by viewModel.currentContactName.collectAsState()
                         val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
                         val pendingDraftText by viewModel.pendingDraftText.collectAsState()
 
+                        val bottomNavBar: @Composable () -> Unit = {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = selectedTab == MainTab.MESSAGES,
+                                    onClick = { viewModel.selectTab(MainTab.MESSAGES) },
+                                    icon = { Icon(Icons.Filled.Email, contentDescription = null) },
+                                    label = { Text("Messages") }
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == MainTab.INSIGHTS,
+                                    onClick = { viewModel.selectTab(MainTab.INSIGHTS) },
+                                    icon = { Icon(Icons.Filled.Info, contentDescription = null) },
+                                    label = { Text("Insights") }
+                                )
+                            }
+                        }
+
                         AnimatedContent(
-                            targetState = activeChat,
-                            contentKey = { it?.threadId ?: -1L },
-                            transitionSpec = {
-                                if (targetState != null) {
-                                    (slideInHorizontally { it / 3 } + fadeIn())
-                                        .togetherWith(slideOutHorizontally { -it / 4 } + fadeOut())
-                                } else {
-                                    (slideInHorizontally { -it / 4 } + fadeIn())
-                                        .togetherWith(slideOutHorizontally { it / 3 } + fadeOut())
+                            targetState = Triple(activeChat, drillDown, selectedTab),
+                            contentKey = { (chat, drill, tab) ->
+                                when {
+                                    chat != null -> "chat:${chat.threadId}"
+                                    drill != null -> "drill:${drill.title}"
+                                    else -> "tab:${tab.name}"
                                 }
                             },
-                            label = "chat_navigation"
-                        ) { chat ->
-                            if (chat == null) {
-                                ConversationListScreen(
-                                    conversations = conversations,
-                                    scrollPosition = scrollPosition,
-                                    onSaveScrollPosition = { index, offset, anchorThreadId ->
-                                        viewModel.saveScrollPosition(index, offset, anchorThreadId)
-                                    },
-                                    onChatSelected = { threadId, address ->
-                                        viewModel.openChat(threadId, address)
-                                    },
-                                    onCreateChatWithNumber = { number ->
-                                        viewModel.openChatWithNumber(number)
-                                    },
-                                    onCreateChatFromContactUri = { uri ->
-                                        viewModel.openChatFromContactUri(uri)
-                                    },
-                                    onDeleteConversation = { threadId ->
-                                        viewModel.deleteConversation(threadId)
-                                    }
-                                )
-                            } else {
-                                ChatScreen(
-                                    contactName = contactName,
-                                    messages = messages,
-                                    hasMoreMessages = hasMoreMessages,
-                                    initialDraft = pendingDraftText,
-                                    onDraftConsumed = { viewModel.clearPendingDraft() },
-                                    onLoadMore = { viewModel.loadMoreMessages() },
-                                    onSendMessage = { text -> viewModel.sendMessage(text) },
-                                    onDeleteMessage = { msgId -> viewModel.deleteMessage(msgId) },
-                                    onBack = { viewModel.closeChat() }
-                                )
+                            transitionSpec = {
+                                val enteringSubScreen =
+                                    (targetState.first != null && initialState.first == null) ||
+                                        (targetState.second != null && initialState.second == null && targetState.first == null)
+                                val leavingSubScreen =
+                                    (targetState.first == null && initialState.first != null) ||
+                                        (targetState.second == null && initialState.second != null && initialState.first == null)
+                                when {
+                                    enteringSubScreen -> (slideInHorizontally { it / 3 } + fadeIn())
+                                        .togetherWith(slideOutHorizontally { -it / 4 } + fadeOut())
+                                    leavingSubScreen -> (slideInHorizontally { -it / 4 } + fadeIn())
+                                        .togetherWith(slideOutHorizontally { it / 3 } + fadeOut())
+                                    else -> fadeIn().togetherWith(fadeOut())
+                                }
+                            },
+                            label = "main_navigation"
+                        ) { (chat, drill, tab) ->
+                            when {
+                                chat != null -> {
+                                    ChatScreen(
+                                        contactName = contactName,
+                                        messages = messages,
+                                        hasMoreMessages = hasMoreMessages,
+                                        initialDraft = pendingDraftText,
+                                        onDraftConsumed = { viewModel.clearPendingDraft() },
+                                        onLoadMore = { viewModel.loadMoreMessages() },
+                                        onSendMessage = { text -> viewModel.sendMessage(text) },
+                                        onDeleteMessage = { msgId -> viewModel.deleteMessage(msgId) },
+                                        onBack = { viewModel.closeChat() }
+                                    )
+                                }
+                                drill != null -> {
+                                    InsightsDrillDownScreen(
+                                        drillDown = drill,
+                                        onBack = { viewModel.closeDrillDown() },
+                                        onOpenMessageThread = { threadId, sender ->
+                                            viewModel.openChat(threadId, sender)
+                                        }
+                                    )
+                                }
+                                tab == MainTab.INSIGHTS -> {
+                                    InsightsScreen(
+                                        syncState = syncState,
+                                        timeframe = insightsTimeframe,
+                                        insightsState = insightsState,
+                                        bottomBar = bottomNavBar,
+                                        onTimeframeSelected = { viewModel.selectTimeframe(it) },
+                                        onRescan = { viewModel.rescanIndex() },
+                                        onTxnTypeClick = { viewModel.openTxnTypeDrillDown(it) },
+                                        onRailClick = { viewModel.openRailDrillDown(it) },
+                                        onMerchantClick = { viewModel.openMerchantDrillDown(it) },
+                                        onTraiCategoryClick = { viewModel.openTraiCategoryDrillDown(it) },
+                                        onSenderClick = { viewModel.openSenderDrillDown(it) },
+                                        onToggleMuteSender = { sender, muted ->
+                                            viewModel.toggleMuteSender(sender, muted)
+                                        },
+                                        onRecurringClick = { viewModel.openRecurringDrillDown(it) }
+                                    )
+                                }
+                                else -> {
+                                    ConversationListScreen(
+                                        conversations = conversations,
+                                        scrollPosition = scrollPosition,
+                                        headerTitle = null,
+                                        searchQuery = searchQuery,
+                                        onSearchQueryChange = { viewModel.setSearchQuery(it) },
+                                        selectedFilter = selectedFilter,
+                                        onFilterSelected = { viewModel.selectFilter(it) },
+                                        searchHits = searchHits,
+                                        filteredThreadIds = filteredThreadIds,
+                                        syncState = syncState,
+                                        bottomBar = bottomNavBar,
+                                        onSaveScrollPosition = { index, offset, anchorThreadId ->
+                                            viewModel.saveScrollPosition(index, offset, anchorThreadId)
+                                        },
+                                        onChatSelected = { threadId, address ->
+                                            viewModel.openChat(threadId, address)
+                                        },
+                                        onCreateChatWithNumber = { number ->
+                                            viewModel.openChatWithNumber(number)
+                                        },
+                                        onCreateChatFromContactUri = { uri ->
+                                            viewModel.openChatFromContactUri(uri)
+                                        },
+                                        onDeleteConversation = { threadId ->
+                                            viewModel.deleteConversation(threadId)
+                                        }
+                                    )
+                                }
                             }
                         }
                     } else {

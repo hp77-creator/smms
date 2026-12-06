@@ -5,12 +5,14 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -22,10 +24,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -39,6 +50,8 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
     var conversations by remember { mutableStateOf<List<Conversation>>(emptyList()) }
     var refreshTrigger by remember { mutableIntStateOf(0) }
     var scrollPosition by remember { mutableStateOf(ConversationScrollPosition()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf(MessageCategoryFilter.ALL) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(context) {
@@ -59,6 +72,11 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
     ConversationListScreen(
         conversations = conversations,
         scrollPosition = scrollPosition,
+        headerTitle = "Messages",
+        searchQuery = searchQuery,
+        onSearchQueryChange = { searchQuery = it },
+        selectedFilter = selectedFilter,
+        onFilterSelected = { selectedFilter = it },
         onSaveScrollPosition = { index, offset, anchorThreadId ->
             scrollPosition = ConversationScrollPosition(index, offset, anchorThreadId)
         },
@@ -90,11 +108,20 @@ fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> U
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConversationListScreen(
     conversations: List<Conversation>,
     scrollPosition: ConversationScrollPosition = ConversationScrollPosition(),
+    headerTitle: String? = "Messages",
+    searchQuery: String = "",
+    onSearchQueryChange: (String) -> Unit = {},
+    selectedFilter: MessageCategoryFilter = MessageCategoryFilter.ALL,
+    onFilterSelected: (MessageCategoryFilter) -> Unit = {},
+    searchHits: List<IndexedSearchHit> = emptyList(),
+    filteredThreadIds: Set<Long>? = null,
+    syncState: SyncUiState = SyncUiState(),
+    bottomBar: @Composable () -> Unit = {},
     onSaveScrollPosition: (Int, Int, Long?) -> Unit = { _, _, _ -> },
     onChatSelected: (Long, String) -> Unit,
     onCreateChatWithNumber: (String) -> Unit,
@@ -103,18 +130,46 @@ fun ConversationListScreen(
 ) {
     var showNewMessageDialog by remember { mutableStateOf(false) }
     var conversationToDelete by remember { mutableStateOf<Conversation?>(null) }
-    var isSearching by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchFocused by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
 
-    val displayedConversations = remember(conversations, searchQuery) {
-        val query = searchQuery.trim()
-        if (query.isEmpty()) {
-            conversations
+    val conversationByThread = remember(conversations) {
+        conversations.associateBy { it.threadId }
+    }
+
+    val showingIndexedHits = searchQuery.isNotBlank() && syncState.isInitialSyncDone
+
+    val displayedConversations = remember(conversations, searchQuery, selectedFilter, filteredThreadIds, showingIndexedHits) {
+        if (showingIndexedHits) {
+            emptyList()
         } else {
+            val query = searchQuery.trim()
             conversations.filter { convo ->
-                convo.contactName.contains(query, ignoreCase = true) ||
+                val matchesQuery = query.isEmpty() ||
+                    convo.contactName.contains(query, ignoreCase = true) ||
                     convo.address.contains(query, ignoreCase = true) ||
                     convo.snippet.contains(query, ignoreCase = true)
+
+                val matchesFilter = when (selectedFilter) {
+                    MessageCategoryFilter.ALL -> true
+                    MessageCategoryFilter.TRANSACTIONS,
+                    MessageCategoryFilter.OTPS,
+                    MessageCategoryFilter.PROMOS -> {
+                        if (filteredThreadIds != null) {
+                            convo.threadId in filteredThreadIds
+                        } else {
+                            val parsed = SmsParser.parse(convo.address, convo.snippet)
+                            when (selectedFilter) {
+                                MessageCategoryFilter.TRANSACTIONS -> parsed.txnType != null
+                                MessageCategoryFilter.OTPS -> parsed.isOtp
+                                MessageCategoryFilter.PROMOS -> parsed.traiCategory == "P"
+                                else -> true
+                            }
+                        }
+                    }
+                }
+                matchesQuery && matchesFilter
             }
         }
     }
@@ -141,14 +196,14 @@ fun ConversationListScreen(
     )
 
     val persistCurrentScroll = {
-        if (conversations.isNotEmpty() && searchQuery.isEmpty()) {
+        if (conversations.isNotEmpty() && searchQuery.isEmpty() && selectedFilter == MessageCategoryFilter.ALL) {
             val idx = listState.firstVisibleItemIndex.coerceIn(0, conversations.lastIndex)
             val anchorId = conversations.getOrNull(idx)?.threadId
             onSaveScrollPosition(idx, listState.firstVisibleItemScrollOffset, anchorId)
         }
     }
 
-    DisposableEffect(conversations) {
+    DisposableEffect(conversations, searchQuery, selectedFilter) {
         onDispose {
             persistCurrentScroll()
         }
@@ -166,47 +221,13 @@ fun ConversationListScreen(
 
     Scaffold(
         topBar = {
-            if (isSearching) {
+            if (!headerTitle.isNullOrBlank()) {
                 TopAppBar(
-                    title = {
-                        TextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search messages") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surface,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surface
-                            )
-                        )
-                    },
-                    actions = {
-                        IconButton(onClick = {
-                            searchQuery = ""
-                            isSearching = false
-                        }) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Close search"
-                            )
-                        }
-                    }
-                )
-            } else {
-                TopAppBar(
-                    title = { Text("Messages") },
-                    actions = {
-                        IconButton(onClick = { isSearching = true }) {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = "Search"
-                            )
-                        }
-                    }
+                    title = { Text(headerTitle) }
                 )
             }
         },
+        bottomBar = bottomBar,
         floatingActionButton = {
             FloatingActionButton(onClick = { showNewMessageDialog = true }) {
                 Icon(
@@ -216,55 +237,175 @@ fun ConversationListScreen(
             }
         }
     ) { padding ->
-        if (displayedConversations.isEmpty()) {
-            Box(
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            // Material 3 docked-style Search Bar at top of conversation list
+            TextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Search messages") },
+                singleLine = true,
+                shape = RoundedCornerShape(28.dp),
+                leadingIcon = {
+                    IconButton(onClick = {
+                        searchFocused = true
+                        searchFocusRequester.requestFocus()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "Search"
+                        )
+                    }
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty() || searchFocused) {
+                        IconButton(onClick = {
+                            onSearchQueryChange("")
+                            searchFocused = false
+                            focusManager.clearFocus()
+                        }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Close search"
+                            )
+                        }
+                    }
+                },
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    disabledIndicatorColor = Color.Transparent
+                ),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .focusRequester(searchFocusRequester)
+                    .onFocusChanged { searchFocused = it.isFocused }
+            )
+
+            // Quick category filter chips (FlowRow wraps cleanly on narrow screens without conflicting with LazyColumn scroll assertions)
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Filled.Email,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                MessageCategoryFilter.entries.forEach { filter ->
+                    FilterChip(
+                        selected = selectedFilter == filter,
+                        onClick = { onFilterSelected(filter) },
+                        label = { Text(filter.label) }
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            }
+
+            if (syncState.isSyncing && (searchQuery.isNotBlank() || selectedFilter != MessageCategoryFilter.ALL)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    if (syncState.total > 0) {
+                        LinearProgressIndicator(
+                            progress = (syncState.scanned.toFloat() / syncState.total.toFloat()).coerceIn(0f, 1f),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (searchQuery.isNotBlank()) "No matching conversations" else "No messages yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        textAlign = TextAlign.Center
+                        text = if (syncState.total > 0) {
+                            "Indexing ${syncState.scanned} / ${syncState.total} messages..."
+                        } else {
+                            "Indexing messages locally..."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (searchQuery.isBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
+                }
+            }
+
+            val isListEmpty = if (showingIndexedHits) searchHits.isEmpty() else displayedConversations.isEmpty()
+
+            if (isListEmpty) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Filled.Email,
+                            contentDescription = null,
+                            modifier = Modifier.size(48.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        val emptyTitle = when {
+                            searchQuery.isNotBlank() -> "No matching messages"
+                            selectedFilter != MessageCategoryFilter.ALL -> "No ${selectedFilter.label.lowercase()} messages"
+                            else -> "No messages yet"
+                        }
                         Text(
-                            text = "Tap + to start a new conversation",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = emptyTitle,
+                            style = MaterialTheme.typography.titleMedium,
                             textAlign = TextAlign.Center
+                        )
+                        if (searchQuery.isBlank() && selectedFilter == MessageCategoryFilter.ALL) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Tap + to start a new conversation",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            } else if (showingIndexedHits) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp)
+                ) {
+                    items(searchHits, key = { it.id }) { hit ->
+                        val resolvedTitle = conversationByThread[hit.threadId]?.contactName
+                            ?: getCachedContactName(hit.sender)
+                            ?: hit.sender
+                        IndexedMessageHitCard(
+                            hit = hit,
+                            displaySender = resolvedTitle,
+                            useHighlightSnippet = true,
+                            onClick = {
+                                val targetAddress = conversationByThread[hit.threadId]?.address ?: hit.sender
+                                onChatSelected(hit.threadId, targetAddress)
+                            }
                         )
                     }
                 }
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                contentPadding = PaddingValues(vertical = 8.dp)
-            ) {
-                items(displayedConversations, key = { it.threadId }) { convo ->
-                    ConversationItem(
-                        conversation = convo,
-                        onClick = {
-                            persistCurrentScroll()
-                            onChatSelected(convo.threadId, convo.address)
-                        },
-                        onLongClick = { conversationToDelete = convo }
-                    )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp)
+                ) {
+                    items(displayedConversations, key = { it.threadId }) { convo ->
+                        ConversationItem(
+                            conversation = convo,
+                            onClick = {
+                                persistCurrentScroll()
+                                onChatSelected(convo.threadId, convo.address)
+                            },
+                            onLongClick = { conversationToDelete = convo }
+                        )
+                    }
                 }
             }
         }
@@ -458,3 +599,141 @@ suspend fun deleteConversation(context: Context, threadId: Long) =
 
 suspend fun loadConversations(context: Context): List<Conversation> =
     SmsRepository.loadConversations(context)
+
+@Composable
+fun IndexedMessageHitCard(
+    hit: IndexedSearchHit,
+    displaySender: String = hit.sender,
+    useHighlightSnippet: Boolean = false,
+    onClick: () -> Unit
+) {
+    val formattedTime = remember(hit.timestamp) {
+        SmsRepository.formatConversationTime(hit.timestamp)
+    }
+    val highlightColor = MaterialTheme.colorScheme.primary
+    val snippetText = remember(hit.snippet, hit.body, useHighlightSnippet, highlightColor) {
+        if (useHighlightSnippet) {
+            buildHighlightedSnippet(hit.snippet, highlightColor)
+        } else {
+            AnnotatedString(hit.body)
+        }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = displaySender,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hit.amountPaise != null && hit.txnType != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val prefix = if (hit.txnType == "CREDIT") "+" else "-"
+                    Surface(
+                        color = if (hit.txnType == "CREDIT") {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "$prefix${SmsIndexRepository.formatPaiseToInr(hit.amountPaise)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (hit.isOtp) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "OTP",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (hit.traiCategory != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "-${hit.traiCategory}",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (formattedTime.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = formattedTime,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = snippetText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (useHighlightSnippet) 3 else 5,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun buildHighlightedSnippet(
+    rawSnippet: String,
+    highlightColor: Color
+): AnnotatedString {
+    return buildAnnotatedString {
+        var i = 0
+        while (i < rawSnippet.length) {
+            val openIdx = rawSnippet.indexOf('[', i)
+            if (openIdx < 0) {
+                append(rawSnippet.substring(i))
+                break
+            }
+            val closeIdx = rawSnippet.indexOf(']', openIdx + 1)
+            if (closeIdx < 0) {
+                append(rawSnippet.substring(i))
+                break
+            }
+            if (openIdx > i) {
+                append(rawSnippet.substring(i, openIdx))
+            }
+            withStyle(SpanStyle(color = highlightColor, fontWeight = FontWeight.Bold)) {
+                append(rawSnippet.substring(openIdx + 1, closeIdx))
+            }
+            i = closeIdx + 1
+        }
+    }
+}
