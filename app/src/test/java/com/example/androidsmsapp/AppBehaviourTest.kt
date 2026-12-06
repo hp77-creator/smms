@@ -115,7 +115,7 @@ class AppBehaviourTest {
         }
 
         // Open New Chat dialog
-        composeRule.onNodeWithText("+").performClick()
+        composeRule.onNodeWithContentDescription("New message").performClick()
         composeRule.onNodeWithText("New Chat").assertIsDisplayed()
         composeRule.onNodeWithText("Pick from Contacts").assertIsDisplayed()
 
@@ -124,7 +124,7 @@ class AppBehaviourTest {
         composeRule.onNodeWithText("New Chat").assertDoesNotExist()
 
         // Open again, enter phone number, click Chat
-        composeRule.onNodeWithText("+").performClick()
+        composeRule.onNodeWithContentDescription("New message").performClick()
         composeRule.onNodeWithText("Phone number").performTextInput("+15559998888")
         composeRule.onNodeWithText("Chat").performClick()
 
@@ -165,7 +165,8 @@ class AppBehaviourTest {
                 .none { it.layoutInfo.isPlaced }
         }
 
-        composeRule.onNodeWithText("Alice").assertIsNotDisplayed()
+        composeRule.onNodeWithText("Alice").assertDoesNotExist()
+        composeRule.onNodeWithText("No messages yet").assertIsDisplayed()
     }
 
     @Test
@@ -184,22 +185,22 @@ class AppBehaviourTest {
         }
 
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("Alice: Hi there").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Hi there").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Alice").assertIsDisplayed()
-        composeRule.onNodeWithText("Alice: Hi there").assertIsDisplayed()
+        composeRule.onNodeWithText("Hi there").assertIsDisplayed()
 
         // Blank text does not send
-        composeRule.onNodeWithText("Send").performClick()
+        composeRule.onNodeWithContentDescription("Send").performClick()
         assertEquals(1, smsProvider.allMessages().size)
 
         // Type and send a message
         composeRule.onNodeWithText("Type a message").performTextInput("Hello back!")
-        composeRule.onNodeWithText("Send").performClick()
+        composeRule.onNodeWithContentDescription("Send").performClick()
 
         waitUntilWithMainLooper {
             smsProvider.allMessages().size == 2 &&
-                composeRule.onAllNodesWithText("Me: Hello back!").fetchSemanticsNodes().isNotEmpty()
+                composeRule.onAllNodesWithText("Hello back!").fetchSemanticsNodes().isNotEmpty()
         }
 
         val smsManager = app.getSystemService(SmsManager::class.java)
@@ -212,25 +213,25 @@ class AppBehaviourTest {
         assertEquals(1, storedSent.read)
         assertEquals("Hello back!", storedSent.body)
 
-        composeRule.onNodeWithText("Me: Hello back!").assertIsDisplayed()
+        composeRule.onNodeWithText("Hello back!").assertIsDisplayed()
 
         // Long-press to delete sent message
-        composeRule.onNodeWithText("Me: Hello back!").performTouchInput { longClick() }
+        composeRule.onNodeWithText("Hello back!").performTouchInput { longClick() }
         composeRule.onNodeWithText("Delete Message").assertIsDisplayed()
         composeRule.onNodeWithText("Delete").performClick()
 
         waitUntilWithMainLooper { smsProvider.allMessages().size == 1 }
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("Me: Hello back!")
+            composeRule.onAllNodesWithText("Hello back!")
                 .fetchSemanticsNodes()
                 .none { it.layoutInfo.isPlaced }
         }
 
-        composeRule.onNodeWithText("Me: Hello back!").assertIsNotDisplayed()
-        composeRule.onNodeWithText("Alice: Hi there").assertIsDisplayed()
+        composeRule.onNodeWithText("Hello back!").assertIsNotDisplayed()
+        composeRule.onNodeWithText("Hi there").assertIsDisplayed()
 
         // Back button triggers onBack
-        composeRule.onNodeWithText("Back").performClick()
+        composeRule.onNodeWithContentDescription("Back").performClick()
         assertTrue(backPressed)
     }
 
@@ -253,7 +254,7 @@ class AppBehaviourTest {
             .format(java.util.Date(timestamp))
 
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("Alice: First msg").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("First msg").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText(expectedTime).assertIsDisplayed()
 
@@ -262,9 +263,9 @@ class AppBehaviourTest {
         app.contentResolver.notifyChange(Telephony.Sms.CONTENT_URI, null)
 
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("Alice: Incoming live msg").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Incoming live msg").fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("Alice: Incoming live msg").assertIsDisplayed()
+        composeRule.onNodeWithText("Incoming live msg").assertIsDisplayed()
     }
 
     @Test
@@ -281,7 +282,7 @@ class AppBehaviourTest {
         }
 
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("+15551112222: Hello").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Hello").fetchSemanticsNodes().isNotEmpty()
         }
 
         smsProvider.resetQueryCount()
@@ -313,9 +314,9 @@ class AppBehaviourTest {
         }
 
         waitUntilWithMainLooper {
-            composeRule.onAllNodesWithText("+15551112222: Msg #55").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Msg #55").fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("+15551112222: Msg #1").assertDoesNotExist()
+        composeRule.onNodeWithText("Msg #1").assertDoesNotExist()
 
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Load older messages"))
         composeRule.onNodeWithText("Load older messages").performClick()
@@ -325,8 +326,38 @@ class AppBehaviourTest {
                 .fetchSemanticsNodes()
                 .none { it.layoutInfo.isPlaced }
         }
-        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("+15551112222: Msg #1"))
-        composeRule.onNodeWithText("+15551112222: Msg #1").assertIsDisplayed()
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Msg #1"))
+        composeRule.onNodeWithText("Msg #1").assertIsDisplayed()
         composeRule.onNodeWithText("Load older messages").assertDoesNotExist()
+    }
+
+    @Test
+    fun conversationList_searchFiltersConversationsAndShowsUnreadBadge() {
+        contactsProvider.addContact("1", "Alice", "+15551112222")
+        contactsProvider.addContact("2", "Bob", "+15553334444")
+        smsProvider.seedMessage("+15551112222", "Lunch today?", date = 2000L, type = Telephony.Sms.MESSAGE_TYPE_INBOX, read = 0, threadId = 10L)
+        smsProvider.seedMessage("+15551112222", "Ping!", date = 2500L, type = Telephony.Sms.MESSAGE_TYPE_INBOX, read = 0, threadId = 10L)
+        smsProvider.seedMessage("+15553334444", "See you tomorrow", date = 1000L, type = Telephony.Sms.MESSAGE_TYPE_INBOX, read = 1, threadId = 20L)
+
+        composeRule.setContent {
+            ConversationListScreen(
+                context = app,
+                onChatSelected = { _, _ -> }
+            )
+        }
+
+        waitUntilWithMainLooper {
+            composeRule.onAllNodesWithText("Alice").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("2").assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription("Search").performClick()
+        composeRule.onNodeWithText("Search messages").performTextInput("tomorrow")
+
+        composeRule.onNodeWithText("Bob").assertIsDisplayed()
+        composeRule.onNodeWithText("Alice").assertIsNotDisplayed()
+
+        composeRule.onNodeWithContentDescription("Close search").performClick()
+        composeRule.onNodeWithText("Alice").assertIsDisplayed()
     }
 }

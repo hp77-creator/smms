@@ -34,8 +34,8 @@ class NavigationTest {
     @Test
     fun testFabOpensNewChatDialog() {
         composeTestRule.waitForIdle()
-        // Find the Floating Action Button using its text
-        composeTestRule.onNodeWithText("+").performClick()
+        // Find the Floating Action Button using its content description
+        composeTestRule.onNodeWithContentDescription("New message").performClick()
 
         // Verify the dialog opens by checking for the title and input field
         composeTestRule.onNodeWithText("New Chat").assertIsDisplayed()
@@ -47,7 +47,7 @@ class NavigationTest {
     fun testDialogCloseOnCancel() {
         composeTestRule.waitForIdle()
         // Open the dialog
-        composeTestRule.onNodeWithText("+").performClick()
+        composeTestRule.onNodeWithContentDescription("New message").performClick()
         
         // Assert it opened
         composeTestRule.onNodeWithText("New Chat").assertIsDisplayed()

@@ -17,6 +17,12 @@ data class ActiveChat(
     val address: String
 )
 
+data class ConversationScrollPosition(
+    val index: Int = 0,
+    val offset: Int = 0,
+    val anchorThreadId: Long? = null
+)
+
 /**
  * Holds conversation list and active chat state across configuration changes
  * with a single debounced ContentObserver for SMS and Contact updates.
@@ -38,10 +44,17 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private val _hasMoreMessages = MutableStateFlow(false)
     val hasMoreMessages: StateFlow<Boolean> = _hasMoreMessages.asStateFlow()
 
+    private val _scrollPosition = MutableStateFlow(ConversationScrollPosition())
+    val scrollPosition: StateFlow<ConversationScrollPosition> = _scrollPosition.asStateFlow()
+
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
     private var conversationsStale = true
     private var startedObserving = false
     private var conversationLoadJob: Job? = null
+
+    fun saveScrollPosition(index: Int, offset: Int, anchorThreadId: Long?) {
+        _scrollPosition.value = ConversationScrollPosition(index, offset, anchorThreadId)
+    }
 
     fun startObserving() {
         if (startedObserving) return
