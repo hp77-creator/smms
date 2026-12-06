@@ -2,6 +2,7 @@ package com.example.androidsmsapp
 
 import android.app.Application
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +30,8 @@ data class InsightsUiState(
     val isLoading: Boolean = false,
     val spendOverview: SpendOverview = SpendOverview(0L, 0L, emptyList(), emptyList()),
     val inboxHygiene: InboxHygiene = InboxHygiene(0, 0, 0, 0, emptyList()),
-    val recurringAndBills: List<RecurringBillItem> = emptyList()
+    val recurringAndBills: List<RecurringBillItem> = emptyList(),
+    val cleanupSummary: HygieneCleanupSummary = HygieneCleanupSummary()
 )
 
 data class InsightsDrillDown(
@@ -109,6 +111,15 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _drillDown = MutableStateFlow<InsightsDrillDown?>(null)
     val drillDown: StateFlow<InsightsDrillDown?> = _drillDown.asStateFlow()
+
+    private val _availableSims = MutableStateFlow<List<SmsSimInfo>>(emptyList())
+    val availableSims: StateFlow<List<SmsSimInfo>> = _availableSims.asStateFlow()
+
+    private val _selectedSubscriptionId = MutableStateFlow<Int?>(null)
+    val selectedSubscriptionId: StateFlow<Int?> = _selectedSubscriptionId.asStateFlow()
+
+    private val _isCurrentSenderMuted = MutableStateFlow(false)
+    val isCurrentSenderMuted: StateFlow<Boolean> = _isCurrentSenderMuted.asStateFlow()
 
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
     private var conversationsStale = true
@@ -241,6 +252,65 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         if (_syncState.value.isInitialSyncDone) {
             loadInsights()
         }
+    }
+
+    fun selectSubscriptionId(subscriptionId: Int?) {
+        _selectedSubscriptionId.value = subscriptionId
+    }
+
+    fun refreshAvailableSims() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val sims = SmsRepository.getAvailableSims(getApplication())
+            _availableSims.value = sims
+            val current = _selectedSubscriptionId.value
+            if (current == null || sims.none { it.subscriptionId == current }) {
+                _selectedSubscriptionId.value = sims.firstOrNull()?.subscriptionId
+            }
+        }
+    }
+
+    fun toggleMuteCurrentSender() {
+        val address = _activeChat.value?.address ?: return
+        val currentlyMuted = _isCurrentSenderMuted.value
+        viewModelScope.launch {
+            if (currentlyMuted) {
+                SmsIndexRepository.unmuteSender(getApplication(), address)
+            } else {
+                SmsIndexRepository.muteSender(getApplication(), address)
+            }
+            _isCurrentSenderMuted.value = !currentlyMuted
+            if (_syncState.value.isInitialSyncDone && _selectedTab.value == MainTab.INSIGHTS) {
+                loadInsights()
+            }
+        }
+    }
+
+    fun cleanExpiredOtps() {
+        viewModelScope.launch {
+            val cutoffMs = System.currentTimeMillis() - OTP_EXPIRY_MS
+            val deleted = SmsIndexRepository.deleteExpiredOtps(getApplication(), cutoffMs)
+            if (deleted > 0) {
+                loadConversationsProgressively(includeSnapshot = false)
+            }
+            loadInsights()
+        }
+    }
+
+    fun cleanMutedSenderPromos() {
+        viewModelScope.launch {
+            val deleted = SmsIndexRepository.deleteMutedSenderPromos(getApplication())
+            if (deleted > 0) {
+                loadConversationsProgressively(includeSnapshot = false)
+            }
+            loadInsights()
+        }
+    }
+
+    suspend fun exportInsightsCsvUri(): Uri? {
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        val app = getApplication<Application>()
+        val file = SmsIndexRepository.exportTransactionsCsv(app, since)
+        return FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
     }
 
     fun toggleMuteSender(sender: String, currentlyMuted: Boolean) {
@@ -393,17 +463,22 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadInsights() {
         insightsLoadJob?.cancel()
-        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
+        val now = System.currentTimeMillis()
+        val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value, now)
+        val prevSince = SmsIndexRepository.computePreviousSinceTimestampMs(_insightsTimeframe.value, now)
+        val otpCutoffMs = now - OTP_EXPIRY_MS
         _insightsState.value = _insightsState.value.copy(isLoading = true)
         insightsLoadJob = viewModelScope.launch {
-            val spend = SmsIndexRepository.getSpendOverview(getApplication(), since)
+            val spend = SmsIndexRepository.getSpendOverview(getApplication(), since, prevSince)
             val hygiene = SmsIndexRepository.getInboxHygiene(getApplication(), since)
             val recurring = SmsIndexRepository.getRecurringAndBills(getApplication(), since)
+            val cleanup = SmsIndexRepository.getCleanupSummary(getApplication(), otpCutoffMs)
             _insightsState.value = InsightsUiState(
                 isLoading = false,
                 spendOverview = spend,
                 inboxHygiene = hygiene,
-                recurringAndBills = recurring
+                recurringAndBills = recurring,
+                cleanupSummary = cleanup
             )
         }
     }
@@ -432,11 +507,13 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             SmsRepository.markThreadAsRead(getApplication(), threadId)
+            _isCurrentSenderMuted.value = SmsIndexRepository.isSenderMuted(getApplication(), address)
             loadMessagesInternal()
             _currentContactName.value = withContext(Dispatchers.IO) {
                 getContactName(getApplication(), address)
             }
         }
+        refreshAvailableSims()
     }
 
     fun openChatWithNumber(rawNumber: String, initialDraft: String? = null) {
@@ -482,8 +559,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(body: String) {
         val chat = _activeChat.value ?: return
         if (body.isBlank()) return
+        val subId = _selectedSubscriptionId.value
         viewModelScope.launch {
-            SmsRepository.sendSms(getApplication(), chat.address, body)
+            SmsRepository.sendSms(getApplication(), chat.address, body, subscriptionId = subId)
             conversationsStale = true
             loadMessagesInternal()
         }
@@ -527,5 +605,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         ActiveChatTracker.setActiveThread(null)
+    }
+
+    companion object {
+        private const val OTP_EXPIRY_MS = 24L * 60L * 60L * 1000L
     }
 }

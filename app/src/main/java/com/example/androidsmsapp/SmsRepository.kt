@@ -1,8 +1,11 @@
 package com.example.androidsmsapp
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
@@ -12,8 +15,10 @@ import android.os.SystemClock
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.awaitClose
@@ -43,6 +48,14 @@ data class Conversation(
     val contactName: String,
     val timestamp: Long = 0L,
     val unreadCount: Int = 0
+)
+
+@Immutable
+data class SmsSimInfo(
+    val subscriptionId: Int,
+    val slotIndex: Int,
+    val displayName: String,
+    val carrierName: String
 )
 
 @Immutable
@@ -522,13 +535,42 @@ object SmsRepository {
         MessagePage(list, hasMore)
     }
 
-    suspend fun sendSms(context: Context, address: String, body: String) = withContext(Dispatchers.IO) {
-        val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.getSystemService(SmsManager::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            SmsManager.getDefault()
+    @SuppressLint("MissingPermission")
+    fun getAvailableSims(context: Context): List<SmsSimInfo> {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return emptyList()
+        return try {
+            val subManager = context.getSystemService(SubscriptionManager::class.java) ?: return emptyList()
+            val list = subManager.activeSubscriptionInfoList.orEmpty()
+            list.sortedBy { it.simSlotIndex }.map { info ->
+                val slotNum = info.simSlotIndex + 1
+                val carrier = info.carrierName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: info.displayName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: "SIM $slotNum"
+                SmsSimInfo(
+                    subscriptionId = info.subscriptionId,
+                    slotIndex = info.simSlotIndex,
+                    displayName = "SIM $slotNum",
+                    carrierName = carrier
+                )
+            }
+        } catch (e: SecurityException) {
+            emptyList()
+        } catch (e: Exception) {
+            emptyList()
         }
+    }
+
+    suspend fun sendSms(
+        context: Context,
+        address: String,
+        body: String,
+        subscriptionId: Int? = null
+    ) = withContext(Dispatchers.IO) {
+        val smsManager = resolveSmsManager(context, subscriptionId)
         smsManager?.sendTextMessage(address, null, body, null, null)
 
         val timestamp = System.currentTimeMillis()
@@ -553,6 +595,24 @@ object SmsRepository {
                     timestamp = timestamp,
                     isIncoming = false
                 )
+            }
+        }
+    }
+
+    private fun resolveSmsManager(context: Context, subscriptionId: Int?): SmsManager? {
+        return if (subscriptionId != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java)?.createForSubscriptionId(subscriptionId)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
             }
         }
     }

@@ -215,4 +215,35 @@ class SmsParserTest {
         assertEquals(50000L, parsed.amountPaise)
         assertEquals("Hdfcbk", parsed.merchant)
     }
+
+    @Test
+    fun extractOtpCode_extractsCodeAcrossCommonIndianFormatsAndIgnoresAmounts() {
+        assertEquals(
+            "482910",
+            SmsParser.extractOtpCode(
+                "AD-HDFCBK-T",
+                "482910 is your OTP for transaction of Rs. 9,999.00 on Card XX4321."
+            )
+        )
+        assertEquals(
+            "654321",
+            SmsParser.extractOtpCode(
+                "JD-ICICIB-T",
+                "Your OTP for Amazon Pay login is 654321. Valid for 10 mins."
+            )
+        )
+        assertEquals(
+            "9012",
+            SmsParser.extractOtpCode(
+                "AX-AXISBK-T",
+                "Use verification code: 9012 for Card X5631."
+            )
+        )
+        assertNull(
+            SmsParser.extractOtpCode(
+                "JX-YESBNK-S",
+                "INR 1,151.00 spent on YES BANK Card X5631 @UPI_SWIGGY"
+            )
+        )
+    }
 }

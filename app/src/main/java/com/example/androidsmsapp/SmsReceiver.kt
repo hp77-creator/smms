@@ -74,6 +74,7 @@ class SmsReceiver : BroadcastReceiver() {
                 if (!isViewingThread && !isMuted) {
                     val senderName = getContactName(context, address)
                     val unreadMessages = SmsRepository.getUnreadInboxMessages(context, threadId)
+                    val otpCode = SmsParser.extractOtpCode(address, body)
                     NotificationHelper.showIncomingSmsNotification(
                         context = context,
                         threadId = threadId,
@@ -81,7 +82,8 @@ class SmsReceiver : BroadcastReceiver() {
                         senderName = senderName,
                         messageBody = body,
                         timestamp = timestamp,
-                        recentUnreadMessages = unreadMessages
+                        recentUnreadMessages = unreadMessages,
+                        otpCode = otpCode
                     )
                 }
             }

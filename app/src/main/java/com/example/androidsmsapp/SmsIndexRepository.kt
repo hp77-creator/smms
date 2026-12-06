@@ -7,7 +7,10 @@ import android.provider.Telephony
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 enum class MessageCategoryFilter(val label: String) {
@@ -59,7 +62,13 @@ data class SpendOverview(
     val totalDebitPaise: Long,
     val totalCreditPaise: Long,
     val byRail: List<RailSpend>,
-    val topMerchants: List<MerchantSpend>
+    val topMerchants: List<MerchantSpend>,
+    val previousPeriodDebitPaise: Long? = null
+)
+
+data class HygieneCleanupSummary(
+    val expiredOtpCount: Int = 0,
+    val mutedPromoCount: Int = 0
 )
 
 data class SpammerSummary(
@@ -381,7 +390,8 @@ object SmsIndexRepository {
 
     suspend fun getSpendOverview(
         context: Context,
-        sinceTimestampMs: Long
+        sinceTimestampMs: Long,
+        previousSinceTimestampMs: Long? = null
     ): SpendOverview = withContext(Dispatchers.IO) {
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
 
@@ -401,6 +411,21 @@ object SmsIndexRepository {
                 totalDebit = c.getLong(0)
                 totalCredit = c.getLong(1)
             }
+        }
+
+        val previousDebit = if (previousSinceTimestampMs != null) {
+            db.rawQuery(
+                """
+                SELECT COALESCE(SUM(amount_paise), 0)
+                FROM messages
+                WHERE txn_type = 'DEBIT' AND timestamp >= ? AND timestamp < ?
+                """.trimIndent(),
+                arrayOf(previousSinceTimestampMs.toString(), sinceTimestampMs.toString())
+            ).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            }
+        } else {
+            null
         }
 
         val byRail = mutableListOf<RailSpend>()
@@ -442,7 +467,151 @@ object SmsIndexRepository {
             }
         }
 
-        SpendOverview(totalDebit, totalCredit, byRail, topMerchants)
+        SpendOverview(totalDebit, totalCredit, byRail, topMerchants, previousDebit)
+    }
+
+    suspend fun getCleanupSummary(
+        context: Context,
+        otpCutoffMs: Long
+    ): HygieneCleanupSummary = withContext(Dispatchers.IO) {
+        val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
+        if (!dbFile.exists()) return@withContext HygieneCleanupSummary()
+        val db = SmsIndexDatabase.getInstance(context).readableDatabase
+
+        val expiredOtps = db.rawQuery(
+            "SELECT COUNT(*) FROM messages WHERE is_otp = 1 AND timestamp < ?",
+            arrayOf(otpCutoffMs.toString())
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+        val mutedPromos = db.rawQuery(
+            """
+            SELECT COUNT(*) FROM messages
+            WHERE trai_category = 'P'
+              AND UPPER(TRIM(sender)) IN (SELECT sender_key FROM muted_senders)
+            """.trimIndent(),
+            null
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+        HygieneCleanupSummary(expiredOtpCount = expiredOtps, mutedPromoCount = mutedPromos)
+    }
+
+    suspend fun deleteExpiredOtps(
+        context: Context,
+        otpCutoffMs: Long
+    ): Int = deleteIndexedMessagesByQuery(
+        context = context,
+        selectSql = "SELECT id FROM messages WHERE is_otp = 1 AND timestamp < ?",
+        args = arrayOf(otpCutoffMs.toString())
+    )
+
+    suspend fun deleteMutedSenderPromos(context: Context): Int = deleteIndexedMessagesByQuery(
+        context = context,
+        selectSql = """
+            SELECT id FROM messages
+            WHERE trai_category = 'P'
+              AND UPPER(TRIM(sender)) IN (SELECT sender_key FROM muted_senders)
+        """.trimIndent(),
+        args = null
+    )
+
+    private suspend fun deleteIndexedMessagesByQuery(
+        context: Context,
+        selectSql: String,
+        args: Array<String>?
+    ): Int = withContext(Dispatchers.IO) {
+        val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
+        if (!dbFile.exists()) return@withContext 0
+        val db = SmsIndexDatabase.getInstance(context).writableDatabase
+        val targetIds = mutableListOf<Long>()
+        db.rawQuery(selectSql, args).use { c ->
+            while (c.moveToNext()) {
+                targetIds.add(c.getLong(0))
+            }
+        }
+        if (targetIds.isEmpty()) return@withContext 0
+
+        for (id in targetIds) {
+            context.contentResolver.delete(
+                Telephony.Sms.CONTENT_URI,
+                "${Telephony.Sms._ID} = ?",
+                arrayOf(id.toString())
+            )
+        }
+
+        db.beginTransactionNonExclusive()
+        try {
+            val deleteStmt = db.compileStatement("DELETE FROM messages WHERE id = ?")
+            for (id in targetIds) {
+                deleteStmt.bindLong(1, id)
+                deleteStmt.executeUpdateDelete()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        targetIds.size
+    }
+
+    suspend fun exportTransactionsCsv(
+        context: Context,
+        sinceTimestampMs: Long
+    ): File = withContext(Dispatchers.IO) {
+        val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
+        val rows = mutableListOf<IndexedSearchHit>()
+        if (dbFile.exists()) {
+            val db = SmsIndexDatabase.getInstance(context).readableDatabase
+            val sql = """
+                SELECT
+                    id, thread_id, sender, body, body AS match_snippet, timestamp,
+                    trai_category, is_otp, txn_type, amount_paise, payment_rail, merchant
+                FROM messages
+                WHERE txn_type IS NOT NULL AND timestamp >= ?
+                ORDER BY timestamp DESC
+            """.trimIndent()
+            db.rawQuery(sql, arrayOf(sinceTimestampMs.toString())).use { c ->
+                while (c.moveToNext()) {
+                    rows.add(readSearchHit(c))
+                }
+            }
+        }
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(exportDir, "siftms_transactions.csv")
+        file.writeText(buildTransactionsCsv(rows))
+        file
+    }
+
+    internal fun buildTransactionsCsv(rows: List<IndexedSearchHit>): String {
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val sb = StringBuilder()
+        sb.appendLine("Date,Sender,Type,Amount_INR,Rail,Merchant,Message")
+        for (hit in rows) {
+            val dateStr = dateFormat.format(Date(hit.timestamp))
+            val amountStr = hit.amountPaise?.let { paise ->
+                val abs = kotlin.math.abs(paise)
+                val rupees = abs / 100L
+                val rem = (abs % 100L).toInt()
+                "${if (paise < 0) "-" else ""}$rupees.${rem.toString().padStart(2, '0')}"
+            } ?: ""
+            sb.append(csvCell(dateStr)).append(',')
+                .append(csvCell(hit.sender)).append(',')
+                .append(csvCell(hit.txnType.orEmpty())).append(',')
+                .append(csvCell(amountStr)).append(',')
+                .append(csvCell(hit.paymentRail.orEmpty())).append(',')
+                .append(csvCell(hit.merchant.orEmpty())).append(',')
+                .append(csvCell(hit.body))
+                .append('\n')
+        }
+        return sb.toString()
+    }
+
+    private fun csvCell(raw: String): String {
+        val normalized = raw.replace('\n', ' ').replace('\r', ' ')
+        val safe = if (normalized.isNotEmpty() && normalized[0] in charArrayOf('=', '+', '-', '@')) {
+            "'$normalized"
+        } else {
+            normalized
+        }
+        return "\"${safe.replace("\"", "\"\"")}\""
     }
 
     suspend fun getInboxHygiene(
@@ -665,6 +834,27 @@ object SmsIndexRepository {
             }
         }
         return cal.timeInMillis
+    }
+
+    fun computePreviousSinceTimestampMs(
+        timeframe: InsightsTimeframe,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long? {
+        val currentStart = computeSinceTimestampMs(timeframe, nowMs)
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = currentStart
+        }
+        return when (timeframe) {
+            InsightsTimeframe.THIS_MONTH -> {
+                cal.add(Calendar.MONTH, -1)
+                cal.timeInMillis
+            }
+            InsightsTimeframe.LAST_3_MONTHS -> {
+                cal.add(Calendar.MONTH, -3)
+                cal.timeInMillis
+            }
+            InsightsTimeframe.ALL_TIME -> null
+        }
     }
 
     fun formatPaiseToInr(amountPaise: Long): String {

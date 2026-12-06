@@ -460,4 +460,68 @@ class MainActivityBehaviourTest {
             composeRule.onNodeWithText("Spend Overview").assertIsDisplayed()
         }
     }
+
+    @Test
+    @Config(qualifiers = "w411dp-h915dp")
+    fun insightsTab_showsTrendAndHygieneCleanupActions() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        val now = System.currentTimeMillis()
+        val prevMonthMid = java.util.Calendar.getInstance().apply {
+            timeInMillis = now
+            add(java.util.Calendar.MONTH, -1)
+            set(java.util.Calendar.DAY_OF_MONTH, 15)
+        }.timeInMillis
+
+        // Current month spend Rs. 1,500 vs previous month Rs. 1,000 -> +50% vs prev
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 1,500.00 debited via UPI to swiggy@icici.",
+            date = now - 2000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 1,000.00 debited via UPI to zomato@icici.",
+            date = prevMonthMid,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        smsProvider.seedMessage(
+            "AD-HDFCBK-T",
+            "123456 is your OTP for login.",
+            date = now - 48L * 60L * 60L * 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 20L
+        )
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Insights").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeRule.onNodeWithText("Insights").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("+50% vs prev").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithContentDescription("Export CSV").assertIsDisplayed()
+            composeRule.onNodeWithText("+50% vs prev").assertIsDisplayed()
+
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Clean 1 expired OTPs"))
+            composeRule.onNodeWithText("Clean 1 expired OTPs").performClick()
+            composeRule.onNodeWithText("Delete Expired OTPs").assertIsDisplayed()
+            composeRule.onNodeWithText("Delete").performClick()
+
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("Clean 1 expired OTPs").fetchSemanticsNodes().isEmpty()
+            }
+            composeRule.onNodeWithText("Clean 1 expired OTPs").assertDoesNotExist()
+        }
+    }
 }

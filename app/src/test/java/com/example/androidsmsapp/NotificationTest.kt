@@ -3,6 +3,7 @@ package com.example.androidsmsapp
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
 import android.provider.ContactsContract
@@ -197,6 +198,32 @@ class NotificationTest {
         assertEquals(1, messages[0].read)
         assertEquals(Telephony.Sms.MESSAGE_TYPE_SENT, messages[1].type)
         assertEquals("On my way!", messages[1].body)
+        assertTrue(shadowOf(notificationManager).allNotifications.isEmpty())
+    }
+
+    @Test
+    fun processIncomingOtpSms_addsCopyOtpActionAndReceiverCopiesCodeToClipboard() = runTest {
+        SmsReceiver.processIncomingSms(
+            context = app,
+            messagesBySender = mapOf("AD-HDFCBK-T" to "482910 is your OTP for login. Do not share."),
+            timestamp = 6000L
+        )
+
+        val notifications = shadowOf(notificationManager).allNotifications
+        assertEquals(1, notifications.size)
+        val notification = notifications[0]
+        assertEquals(3, notification.actions.size)
+        assertEquals("Copy 482910", notification.actions[2].title.toString())
+
+        val copyIntent = Intent(NotificationActionReceiver.ACTION_COPY_OTP).apply {
+            putExtra(NotificationHelper.EXTRA_THREAD_ID, smsProvider.allMessages().single().threadId)
+            putExtra(NotificationHelper.EXTRA_OTP_CODE, "482910")
+        }
+        NotificationActionReceiver.handleAction(app, copyIntent)
+
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        assertEquals("482910", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        assertEquals(1, smsProvider.allMessages().single().read)
         assertTrue(shadowOf(notificationManager).allNotifications.isEmpty())
     }
 }
