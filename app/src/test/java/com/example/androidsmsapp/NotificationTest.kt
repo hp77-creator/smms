@@ -226,4 +226,43 @@ class NotificationTest {
         assertEquals(1, smsProvider.allMessages().single().read)
         assertTrue(shadowOf(notificationManager).allNotifications.isEmpty())
     }
+
+    @Test
+    fun multipleThreadNotifications_useDistinctNotificationIdsAndPreserveActionExtras() {
+        NotificationHelper.showIncomingSmsNotification(
+            context = app,
+            threadId = 101L,
+            address = "+15551110001",
+            senderName = "Alice",
+            messageBody = "111222 is your OTP",
+            timestamp = 1000L,
+            otpCode = "111222"
+        )
+        NotificationHelper.showIncomingSmsNotification(
+            context = app,
+            threadId = 202L,
+            address = "+15551110002",
+            senderName = "Bob",
+            messageBody = "333444 is your OTP",
+            timestamp = 2000L,
+            otpCode = "333444"
+        )
+
+        val notifications = shadowOf(notificationManager).allNotifications
+        assertEquals(2, notifications.size)
+        val threadIdsSeen = notifications.map { n ->
+            assertEquals(3, n.actions.size)
+            val actionIntents = n.actions.map { shadowOf(it.actionIntent).savedIntent }
+            assertEquals(
+                listOf(
+                    NotificationActionReceiver.ACTION_DIRECT_REPLY,
+                    NotificationActionReceiver.ACTION_MARK_READ,
+                    NotificationActionReceiver.ACTION_COPY_OTP
+                ),
+                actionIntents.map { it.action }
+            )
+            actionIntents[0].getLongExtra(NotificationHelper.EXTRA_THREAD_ID, -1L)
+        }.toSet()
+        assertEquals(setOf(101L, 202L), threadIdsSeen)
+    }
 }

@@ -221,29 +221,61 @@ class SmsParserTest {
         assertEquals(
             "482910",
             SmsParser.extractOtpCode(
-                "AD-HDFCBK-T",
                 "482910 is your OTP for transaction of Rs. 9,999.00 on Card XX4321."
             )
         )
         assertEquals(
             "654321",
             SmsParser.extractOtpCode(
-                "JD-ICICIB-T",
                 "Your OTP for Amazon Pay login is 654321. Valid for 10 mins."
             )
         )
         assertEquals(
             "9012",
             SmsParser.extractOtpCode(
-                "AX-AXISBK-T",
                 "Use verification code: 9012 for Card X5631."
             )
         )
         assertNull(
             SmsParser.extractOtpCode(
-                "JX-YESBNK-S",
                 "INR 1,151.00 spent on YES BANK Card X5631 @UPI_SWIGGY"
             )
         )
+    }
+
+    @Test
+    fun parse_handlesIgnoreIfAlreadyPaidCancelledRefundSecurityWarningAndMerchantTime() {
+        val reminder = SmsParser.parse(
+            "AD-AIRTEL-S",
+            "Your Airtel bill of Rs. 799.00 is due on 10-Dec-2026. Ignore if already paid."
+        )
+        assertEquals(null, reminder.txnType)
+        assertTrue(reminder.isBillReminder)
+
+        val refund = SmsParser.parse(
+            "AD-HDFCBK-S",
+            "Your order at Swiggy is cancelled. Refund of Rs. 250.00 credited to card XX1234."
+        )
+        assertEquals("CREDIT", refund.txnType)
+        assertEquals(25000L, refund.amountPaise)
+
+        val securityNotice = SmsParser.parse(
+            "AD-SBIINB-S",
+            "Dear Customer, never share your OTP or PIN with anyone. Service Ref No 987654 logged."
+        )
+        assertFalse(securityNotice.isOtp)
+        assertNull(SmsParser.extractOtpCode("Never share OTP with anyone. Ref No 987654 registered."))
+
+        val merchantWithTime = SmsParser.parse(
+            "AD-ICICIB-S",
+            "Spent Rs. 450.00 on Card XX1234 at Amazon at 10 pm on 05-Dec."
+        )
+        assertEquals("Amazon", merchantWithTime.merchant)
+
+        val onlyTimeAfterAt = SmsParser.parse(
+            "AD-ICICIB-S",
+            "Spent Rs. 450.00 on Card XX1234 at 10:30 PM on 05-Dec."
+        )
+        assertEquals("Icicib", onlyTimeAfterAt.merchant)
     }
 }

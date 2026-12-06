@@ -23,7 +23,10 @@ object NotificationHelper {
     const val EXTRA_OTP_CODE = "extra_otp_code"
     const val KEY_TEXT_REPLY = "key_text_reply"
 
-    fun notificationIdForThread(threadId: Long): Int = threadId.toInt()
+    fun notificationIdForThread(threadId: Long): Int = threadId.hashCode()
+
+    private fun requestCodeFor(threadId: Long, actionOffset: Int): Int =
+        threadId.hashCode() * 4 + actionOffset
 
     fun ensureNotificationChannel(context: Context) {
         val notificationManager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -91,7 +94,7 @@ object NotificationHelper {
         }
         val contentPendingIntent = PendingIntent.getActivity(
             context,
-            notificationId,
+            requestCodeFor(threadId, 0),
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -111,7 +114,7 @@ object NotificationHelper {
         }
         val replyPendingIntent = PendingIntent.getBroadcast(
             context,
-            notificationId,
+            requestCodeFor(threadId, 1),
             replyIntent,
             replyPendingIntentFlags
         )
@@ -130,7 +133,7 @@ object NotificationHelper {
         }
         val markReadPendingIntent = PendingIntent.getBroadcast(
             context,
-            notificationId,
+            requestCodeFor(threadId, 2),
             markReadIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -159,7 +162,7 @@ object NotificationHelper {
                     }
                     val copyOtpPendingIntent = PendingIntent.getBroadcast(
                         context,
-                        notificationId,
+                        requestCodeFor(threadId, 3),
                         copyOtpIntent,
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )

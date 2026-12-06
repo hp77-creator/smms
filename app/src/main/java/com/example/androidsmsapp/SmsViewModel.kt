@@ -5,11 +5,15 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,6 +83,15 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingDraftText = MutableStateFlow("")
     val pendingDraftText: StateFlow<String> = _pendingDraftText.asStateFlow()
 
+    private val _currentDraft = MutableStateFlow("")
+    val currentDraft: StateFlow<String> = _currentDraft.asStateFlow()
+
+    private val _pendingComposeBody = MutableStateFlow<String?>(null)
+    val pendingComposeBody: StateFlow<String?> = _pendingComposeBody.asStateFlow()
+
+    private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
+
     private val _pendingLaunchTarget = MutableStateFlow<SmsLaunchTarget?>(null)
     val pendingLaunchTarget: StateFlow<SmsLaunchTarget?> = _pendingLaunchTarget.asStateFlow()
 
@@ -122,26 +135,65 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     val isCurrentSenderMuted: StateFlow<Boolean> = _isCurrentSenderMuted.asStateFlow()
 
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
+    private val draftsByThread = mutableMapOf<Long, String>()
     private var conversationsStale = true
+    private var indexOrInsightsStale = false
     private var startedObserving = false
     private var conversationLoadJob: Job? = null
     private var searchJob: Job? = null
     private var syncJob: Job? = null
+    private var backgroundReconcileJob: Job? = null
     private var insightsLoadJob: Job? = null
     private var drillDownJob: Job? = null
+    private var lastDrillDownTitle: String? = null
+    private var lastDrillDownSubtitle: String? = null
+    private var lastDrillDownLoader: (suspend () -> List<IndexedSearchHit>)? = null
 
     fun setPendingLaunchTarget(target: SmsLaunchTarget) {
         _pendingLaunchTarget.value = target
     }
 
-    fun consumePendingLaunchTarget() {
+    fun consumePendingLaunchTarget(fromExternalLaunch: Boolean = true) {
         val target = _pendingLaunchTarget.value ?: return
         _pendingLaunchTarget.value = null
-        val address = target.address ?: return
+        if (fromExternalLaunch) {
+            _selectedTab.value = MainTab.MESSAGES
+            closeDrillDown()
+            exitSearch()
+        }
+        val address = target.address
+        if (address.isNullOrBlank()) {
+            if (!target.initialBody.isNullOrBlank()) {
+                if (fromExternalLaunch && _activeChat.value != null) {
+                    closeChat()
+                }
+                _pendingComposeBody.value = target.initialBody
+            }
+            return
+        }
         if (target.threadId != null) {
             openChat(target.threadId, address, target.initialBody)
         } else {
-            openChatWithNumber(address, target.initialBody)
+            val recipientArg = if (target.recipients.size > 1) {
+                target.recipients.joinToString(",")
+            } else {
+                address
+            }
+            openChatWithNumber(recipientArg, target.initialBody)
+        }
+    }
+
+    fun clearPendingComposeBody() {
+        _pendingComposeBody.value = null
+    }
+
+    fun updateCurrentDraft(text: String) {
+        _currentDraft.value = text
+        val activeThreadId = _activeChat.value?.threadId ?: return
+        if (text.isEmpty()) {
+            draftsByThread.remove(activeThreadId)
+        } else {
+            draftsByThread[activeThreadId] = text
         }
     }
 
@@ -167,9 +219,12 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
                 if (_activeChat.value == null) {
                     loadConversationsProgressively(includeSnapshot = false)
                     refreshIndexBackedViewsIfSynced()
+                    scheduleBackgroundIndexReconcile()
                 } else {
                     conversationsStale = true
+                    indexOrInsightsStale = true
                     loadMessagesInternal()
+                    scheduleBackgroundIndexReconcile()
                 }
             }
         }
@@ -226,6 +281,12 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (filter == MessageCategoryFilter.ALL) {
                 _filteredThreadIds.value = null
+            } else if (filter == MessageCategoryFilter.UNREAD) {
+                val unreadIds = _conversations.value
+                    .filter { it.unreadCount > 0 }
+                    .map { it.threadId }
+                    .toSet()
+                _filteredThreadIds.value = unreadIds
             } else if (_syncState.value.isInitialSyncDone) {
                 _filteredThreadIds.value = SmsIndexRepository.getThreadIdsForFilter(getApplication(), filter)
             } else {
@@ -291,6 +352,10 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
             val deleted = SmsIndexRepository.deleteExpiredOtps(getApplication(), cutoffMs)
             if (deleted > 0) {
                 loadConversationsProgressively(includeSnapshot = false)
+                refreshActiveDrillDownIfOpen()
+                _uiMessages.tryEmit("Deleted $deleted expired OTP ${if (deleted == 1) "message" else "messages"}.")
+            } else {
+                _uiMessages.tryEmit("No expired OTP messages could be removed.")
             }
             loadInsights()
         }
@@ -301,6 +366,10 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
             val deleted = SmsIndexRepository.deleteMutedSenderPromos(getApplication())
             if (deleted > 0) {
                 loadConversationsProgressively(includeSnapshot = false)
+                refreshActiveDrillDownIfOpen()
+                _uiMessages.tryEmit("Deleted $deleted muted promotional ${if (deleted == 1) "message" else "messages"}.")
+            } else {
+                _uiMessages.tryEmit("No muted promotional messages could be removed.")
             }
             loadInsights()
         }
@@ -310,6 +379,13 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value)
         val app = getApplication<Application>()
         val file = SmsIndexRepository.exportTransactionsCsv(app, since)
+        val hasRows = withContext(Dispatchers.IO) {
+            file.useLines { lines -> lines.drop(1).any() }
+        }
+        if (!hasRows) {
+            _uiMessages.tryEmit("No transactions in this timeframe to export.")
+            return null
+        }
         return FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
     }
 
@@ -383,6 +459,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeDrillDown() {
         drillDownJob?.cancel()
+        lastDrillDownTitle = null
+        lastDrillDownSubtitle = null
+        lastDrillDownLoader = null
         _drillDown.value = null
     }
 
@@ -392,6 +471,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         loader: suspend () -> List<IndexedSearchHit>
     ) {
         drillDownJob?.cancel()
+        lastDrillDownTitle = title
+        lastDrillDownSubtitle = subtitle
+        lastDrillDownLoader = loader
         _drillDown.value = InsightsDrillDown(title = title, subtitle = subtitle, isLoading = true)
         drillDownJob = viewModelScope.launch {
             val hits = loader()
@@ -401,6 +483,25 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
                 isLoading = false,
                 hits = hits
             )
+        }
+    }
+
+    private fun refreshActiveDrillDownIfOpen() {
+        val current = _drillDown.value ?: return
+        val loader = lastDrillDownLoader ?: return
+        val title = lastDrillDownTitle ?: current.title
+        val subtitle = lastDrillDownSubtitle ?: current.subtitle
+        drillDownJob?.cancel()
+        drillDownJob = viewModelScope.launch {
+            val hits = loader()
+            if (_drillDown.value != null) {
+                _drillDown.value = InsightsDrillDown(
+                    title = title,
+                    subtitle = subtitle,
+                    isLoading = false,
+                    hits = hits
+                )
+            }
         }
     }
 
@@ -419,30 +520,74 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun runIndexSync(forceReloadInsights: Boolean) {
         if (syncJob?.isActive == true) return
+        val wasAlreadyDone = _syncState.value.isInitialSyncDone
         syncJob = viewModelScope.launch {
-            _syncState.value = _syncState.value.copy(isSyncing = true, scanned = 0, total = 0)
-            val finalProgress = SmsIndexRepository.syncFromSystemSms(getApplication()) { progress ->
-                _syncState.value = SyncUiState(
-                    isInitialSyncDone = false,
-                    isSyncing = true,
-                    scanned = progress.scanned,
-                    total = progress.total
-                )
-            }
-            _syncState.value = SyncUiState(
-                isInitialSyncDone = true,
-                isSyncing = false,
-                scanned = finalProgress.scanned,
-                total = finalProgress.total
+            _syncState.value = _syncState.value.copy(
+                isInitialSyncDone = wasAlreadyDone,
+                isSyncing = true,
+                scanned = 0,
+                total = 0
             )
-            refreshIndexBackedViewsIfSynced(forceInsights = forceReloadInsights)
+            try {
+                val finalProgress = SmsIndexRepository.syncFromSystemSms(getApplication()) { progress ->
+                    _syncState.value = SyncUiState(
+                        isInitialSyncDone = wasAlreadyDone,
+                        isSyncing = true,
+                        scanned = progress.scanned,
+                        total = progress.total
+                    )
+                }
+                _syncState.value = SyncUiState(
+                    isInitialSyncDone = true,
+                    isSyncing = false,
+                    scanned = finalProgress.scanned,
+                    total = finalProgress.total
+                )
+                refreshIndexBackedViewsIfSynced(forceInsights = forceReloadInsights)
+                refreshActiveDrillDownIfOpen()
+            } catch (ce: CancellationException) {
+                _syncState.value = _syncState.value.copy(
+                    isInitialSyncDone = wasAlreadyDone,
+                    isSyncing = false
+                )
+                throw ce
+            } catch (e: Exception) {
+                _syncState.value = _syncState.value.copy(
+                    isInitialSyncDone = wasAlreadyDone,
+                    isSyncing = false
+                )
+                _uiMessages.tryEmit("Failed to index messages: ${e.message ?: "unknown error"}")
+            }
+        }
+    }
+
+    private fun scheduleBackgroundIndexReconcile() {
+        backgroundReconcileJob?.cancel()
+        backgroundReconcileJob = viewModelScope.launch {
+            if (!SmsIndexRepository.isInitialSyncDone(getApplication())) return@launch
+            if (syncJob?.isActive == true) return@launch
+            delay(250)
+            runCatching {
+                SmsIndexRepository.syncFromSystemSms(getApplication())
+            }.onSuccess {
+                refreshIndexBackedViewsIfSynced()
+                refreshActiveDrillDownIfOpen()
+            }
         }
     }
 
     private fun refreshIndexBackedViewsIfSynced(forceInsights: Boolean = false) {
         viewModelScope.launch {
+            if (_selectedFilter.value == MessageCategoryFilter.UNREAD) {
+                _filteredThreadIds.value = _conversations.value
+                    .filter { it.unreadCount > 0 }
+                    .map { it.threadId }
+                    .toSet()
+            }
             if (!SmsIndexRepository.isInitialSyncDone(getApplication())) return@launch
-            if (_selectedFilter.value != MessageCategoryFilter.ALL) {
+            if (_selectedFilter.value != MessageCategoryFilter.ALL &&
+                _selectedFilter.value != MessageCategoryFilter.UNREAD
+            ) {
                 _filteredThreadIds.value = SmsIndexRepository.getThreadIdsForFilter(
                     getApplication(),
                     _selectedFilter.value
@@ -455,7 +600,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
                     filter = _selectedFilter.value
                 )
             }
-            if (_selectedTab.value == MainTab.INSIGHTS || forceInsights) {
+            if (_selectedTab.value == MainTab.INSIGHTS || _drillDown.value != null || forceInsights) {
                 loadInsights()
             }
         }
@@ -465,11 +610,16 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         insightsLoadJob?.cancel()
         val now = System.currentTimeMillis()
         val since = SmsIndexRepository.computeSinceTimestampMs(_insightsTimeframe.value, now)
-        val prevSince = SmsIndexRepository.computePreviousSinceTimestampMs(_insightsTimeframe.value, now)
+        val prevWindow = SmsIndexRepository.computePreviousPeriodWindowMs(_insightsTimeframe.value, now)
         val otpCutoffMs = now - OTP_EXPIRY_MS
         _insightsState.value = _insightsState.value.copy(isLoading = true)
         insightsLoadJob = viewModelScope.launch {
-            val spend = SmsIndexRepository.getSpendOverview(getApplication(), since, prevSince)
+            val spend = SmsIndexRepository.getSpendOverview(
+                context = getApplication(),
+                sinceTimestampMs = since,
+                previousSinceTimestampMs = prevWindow?.first,
+                previousEndTimestampMs = prevWindow?.second ?: since
+            )
             val hygiene = SmsIndexRepository.getInboxHygiene(getApplication(), since)
             val recurring = SmsIndexRepository.getRecurringAndBills(getApplication(), since)
             val cleanup = SmsIndexRepository.getCleanupSummary(getApplication(), otpCutoffMs)
@@ -501,12 +651,20 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         _currentContactName.value = getCachedContactName(address) ?: address
         _messages.value = emptyList()
         _hasMoreMessages.value = false
-        if (!initialDraft.isNullOrEmpty()) {
-            _pendingDraftText.value = initialDraft
+        val resolvedDraft = if (!initialDraft.isNullOrEmpty()) {
+            draftsByThread[threadId] = initialDraft
+            initialDraft
+        } else {
+            draftsByThread[threadId].orEmpty()
         }
+        _currentDraft.value = resolvedDraft
+        _pendingDraftText.value = resolvedDraft
 
         viewModelScope.launch {
-            SmsRepository.markThreadAsRead(getApplication(), threadId)
+            val updatedUnread = SmsRepository.markThreadAsRead(getApplication(), threadId)
+            if (updatedUnread > 0) {
+                conversationsStale = true
+            }
             _isCurrentSenderMuted.value = SmsIndexRepository.isSenderMuted(getApplication(), address)
             loadMessagesInternal()
             _currentContactName.value = withContext(Dispatchers.IO) {
@@ -518,33 +676,45 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openChatWithNumber(rawNumber: String, initialDraft: String? = null) {
         if (rawNumber.isBlank()) return
+        val draftToUse = initialDraft ?: _pendingComposeBody.value
+        _pendingComposeBody.value = null
         viewModelScope.launch {
             val threadId = SmsRepository.getOrCreateThreadId(getApplication(), rawNumber)
-            openChat(threadId, rawNumber, initialDraft)
+            openChat(threadId, rawNumber, draftToUse)
         }
     }
 
-    fun openChatFromContactUri(uri: Uri) {
+    fun openChatFromContactUri(uri: Uri, initialDraft: String? = null) {
         viewModelScope.launch {
             val cleanNumber = withContext(Dispatchers.IO) {
                 getPhoneNumberFromContactUri(getApplication(), uri)
                     ?.replace(Regex("[^0-9+]"), "")
             }
             if (!cleanNumber.isNullOrBlank()) {
+                val draftToUse = initialDraft ?: _pendingComposeBody.value
+                _pendingComposeBody.value = null
                 val threadId = SmsRepository.getOrCreateThreadId(getApplication(), cleanNumber)
-                openChat(threadId, cleanNumber)
+                openChat(threadId, cleanNumber, draftToUse)
+            } else {
+                _uiMessages.tryEmit("Selected contact does not have a phone number.")
             }
         }
     }
 
     fun closeChat() {
         _activeChat.value = null
+        _currentDraft.value = ""
         _pendingDraftText.value = ""
         ActiveChatTracker.setActiveThread(null)
         _messages.value = emptyList()
         _hasMoreMessages.value = false
         if (conversationsStale) {
             loadConversationsProgressively(includeSnapshot = false)
+        }
+        if (indexOrInsightsStale) {
+            indexOrInsightsStale = false
+            refreshActiveDrillDownIfOpen()
+            refreshIndexBackedViewsIfSynced()
         }
     }
 
@@ -560,10 +730,22 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         val chat = _activeChat.value ?: return
         if (body.isBlank()) return
         val subId = _selectedSubscriptionId.value
+        draftsByThread.remove(chat.threadId)
+        _currentDraft.value = ""
+        _pendingDraftText.value = ""
         viewModelScope.launch {
-            SmsRepository.sendSms(getApplication(), chat.address, body, subscriptionId = subId)
-            conversationsStale = true
-            loadMessagesInternal()
+            val sent = SmsRepository.sendSms(getApplication(), chat.address, body, subscriptionId = subId)
+            if (sent) {
+                conversationsStale = true
+                indexOrInsightsStale = true
+                loadMessagesInternal()
+            } else {
+                draftsByThread[chat.threadId] = body
+                if (_activeChat.value?.threadId == chat.threadId) {
+                    _currentDraft.value = body
+                }
+                _uiMessages.tryEmit("Failed to send message. Check your SIM or signal and try again.")
+            }
         }
     }
 
@@ -571,6 +753,8 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             SmsRepository.deleteConversation(getApplication(), threadId)
             loadConversationsProgressively(includeSnapshot = false)
+            refreshActiveDrillDownIfOpen()
+            refreshIndexBackedViewsIfSynced()
         }
     }
 
@@ -578,7 +762,10 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             SmsRepository.deleteMessage(getApplication(), messageId)
             conversationsStale = true
+            indexOrInsightsStale = true
             loadMessagesInternal()
+            refreshActiveDrillDownIfOpen()
+            refreshIndexBackedViewsIfSynced()
         }
     }
 

@@ -120,7 +120,11 @@ class SmsIndexRepositoryTest {
 
         val allHits = SmsIndexRepository.searchMessages(app, "Amazon")
         assertEquals(3, allHits.size)
-        assertTrue(allHits[0].snippet.contains("[Amazon]"))
+        assertTrue(
+            allHits[0].snippet.contains(
+                "${SmsIndexRepository.SNIPPET_HIGHLIGHT_START}Amazon${SmsIndexRepository.SNIPPET_HIGHLIGHT_END}"
+            )
+        )
 
         val txnHits = SmsIndexRepository.searchMessages(app, "amazon", MessageCategoryFilter.TRANSACTIONS)
         assertEquals(1, txnHits.size)
@@ -352,5 +356,65 @@ class SmsIndexRepositoryTest {
         assertEquals(0, cleanupAfter.expiredOtpCount)
         assertEquals(0, cleanupAfter.mutedPromoCount)
         assertEquals(3, smsProvider.allMessages().size)
+    }
+
+    @Test
+    fun searchMatchesContactNameAndLiteralBracketsStayPlainAndRecurringUsesLatestAmount() = runTest {
+        contactsProvider.addContact("1", "Alice", "+91 98765 43210")
+        invalidateContactCache()
+        smsProvider.seedMessage(
+            "+919876543210",
+            "[HDFC] Meet me at 5pm",
+            date = 10_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+        smsProvider.seedMessage(
+            "AX-ICICIB-S",
+            "Rs. 1,999.00 debited via UPI AutoPay mandate towards Netflix.",
+            date = 20_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 20L
+        )
+        smsProvider.seedMessage(
+            "AX-ICICIB-S",
+            "Rs. 649.00 debited via UPI AutoPay mandate towards Netflix.",
+            date = 30_000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 20L
+        )
+
+        SmsIndexRepository.syncFromSystemSms(app)
+
+        val aliceHits = SmsIndexRepository.searchMessages(app, "Alice")
+        assertEquals(1, aliceHits.size)
+        assertEquals(10L, aliceHits[0].threadId)
+
+        val bracketHits = SmsIndexRepository.searchMessages(app, "Meet")
+        assertEquals(1, bracketHits.size)
+        assertTrue(bracketHits[0].snippet.contains("[HDFC]"))
+        assertFalse(bracketHits[0].snippet.contains("${SmsIndexRepository.SNIPPET_HIGHLIGHT_START}HDFC"))
+
+        val bills = SmsIndexRepository.getRecurringAndBills(app, sinceTimestampMs = 0L)
+        val netflix = bills.first { it.title == "Netflix" }
+        assertEquals(64900L, netflix.amountPaise)
+        assertEquals(2, netflix.count)
+    }
+
+    @Test
+    fun computePreviousPeriodWindowMs_matchesElapsedMonthToDateWindow() {
+        val cal = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 6, 12, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+        val window = SmsIndexRepository.computePreviousPeriodWindowMs(InsightsTimeframe.THIS_MONTH, nowMs)!!
+        val startCal = java.util.Calendar.getInstance().apply { timeInMillis = window.first }
+        val endCal = java.util.Calendar.getInstance().apply { timeInMillis = window.second }
+
+        assertEquals(java.util.Calendar.NOVEMBER, startCal.get(java.util.Calendar.MONTH))
+        assertEquals(1, startCal.get(java.util.Calendar.DAY_OF_MONTH))
+        assertEquals(java.util.Calendar.NOVEMBER, endCal.get(java.util.Calendar.MONTH))
+        assertEquals(6, endCal.get(java.util.Calendar.DAY_OF_MONTH))
     }
 }

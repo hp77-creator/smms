@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -131,6 +133,10 @@ fun ConversationListScreen(
     searchHits: List<IndexedSearchHit> = emptyList(),
     filteredThreadIds: Set<Long>? = null,
     syncState: SyncUiState = SyncUiState(),
+    pendingComposeBody: String? = null,
+    onDismissPendingComposeBody: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    permissionBanner: (@Composable () -> Unit)? = null,
     bottomBar: @Composable () -> Unit = {},
     onSaveScrollPosition: (Int, Int, Long?) -> Unit = { _, _, _ -> },
     onChatSelected: (Long, String) -> Unit,
@@ -143,6 +149,12 @@ fun ConversationListScreen(
     val searchFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val searchOpen = isSearchActive || searchQuery.isNotEmpty()
+
+    LaunchedEffect(pendingComposeBody) {
+        if (!pendingComposeBody.isNullOrBlank()) {
+            showNewMessageDialog = true
+        }
+    }
 
     val exitSearch = {
         focusManager.clearFocus()
@@ -173,6 +185,13 @@ fun ConversationListScreen(
 
                 val matchesFilter = when (selectedFilter) {
                     MessageCategoryFilter.ALL -> true
+                    MessageCategoryFilter.UNREAD -> {
+                        if (filteredThreadIds != null) {
+                            convo.threadId in filteredThreadIds
+                        } else {
+                            convo.unreadCount > 0
+                        }
+                    }
                     MessageCategoryFilter.TRANSACTIONS,
                     MessageCategoryFilter.OTPS,
                     MessageCategoryFilter.PROMOS -> {
@@ -195,16 +214,16 @@ fun ConversationListScreen(
     }
 
     val initialIndex = remember(conversations.isNotEmpty()) {
-        val anchorId = scrollPosition.anchorThreadId
-        val anchorIdx = if (anchorId != null) {
-            conversations.indexOfFirst { it.threadId == anchorId }
+        if (conversations.isEmpty()) {
+            0
         } else {
-            -1
-        }
-        when {
-            anchorIdx >= 0 -> anchorIdx
-            conversations.isEmpty() -> 0
-            else -> scrollPosition.index.coerceIn(0, conversations.lastIndex)
+            val anchorId = scrollPosition.anchorThreadId
+            val anchorIdx = if (anchorId != null) {
+                conversations.indexOfFirst { it.threadId == anchorId }
+            } else {
+                -1
+            }
+            if (anchorIdx >= 0) anchorIdx else scrollPosition.index.coerceIn(0, conversations.lastIndex)
         }
     }
     val initialOffset = remember(conversations.isNotEmpty()) {
@@ -214,16 +233,48 @@ fun ConversationListScreen(
         initialFirstVisibleItemIndex = initialIndex,
         initialFirstVisibleItemScrollOffset = initialOffset
     )
+    var hasPendingRestore by remember(scrollPosition) {
+        mutableStateOf(
+            conversations.isEmpty() && (
+                scrollPosition.index > 0 ||
+                    scrollPosition.offset > 0 ||
+                    scrollPosition.anchorThreadId != null
+                )
+        )
+    }
 
-    val persistCurrentScroll = {
-        if (conversations.isNotEmpty() && !searchOpen && selectedFilter == MessageCategoryFilter.ALL) {
-            val idx = listState.firstVisibleItemIndex.coerceIn(0, conversations.lastIndex)
-            val anchorId = conversations.getOrNull(idx)?.threadId
-            onSaveScrollPosition(idx, listState.firstVisibleItemScrollOffset, anchorId)
+    LaunchedEffect(conversations.isNotEmpty(), hasPendingRestore) {
+        if (hasPendingRestore && conversations.isNotEmpty()) {
+            hasPendingRestore = false
+            val anchorId = scrollPosition.anchorThreadId
+            val anchorIdx = if (anchorId != null) {
+                conversations.indexOfFirst { it.threadId == anchorId }
+            } else {
+                -1
+            }
+            val targetIndex = when {
+                anchorIdx >= 0 -> anchorIdx
+                else -> scrollPosition.index.coerceIn(0, conversations.lastIndex)
+            }
+            listState.scrollToItem(targetIndex, scrollPosition.offset)
         }
     }
 
-    DisposableEffect(conversations, searchOpen, selectedFilter) {
+    val latestConversations by rememberUpdatedState(conversations)
+    val latestSearchOpen by rememberUpdatedState(searchOpen)
+    val latestFilter by rememberUpdatedState(selectedFilter)
+    val latestSaveScroll by rememberUpdatedState(onSaveScrollPosition)
+
+    val persistCurrentScroll = {
+        val current = latestConversations
+        if (current.isNotEmpty() && !latestSearchOpen && latestFilter == MessageCategoryFilter.ALL) {
+            val idx = listState.firstVisibleItemIndex.coerceIn(0, current.lastIndex)
+            val anchorId = current.getOrNull(idx)?.threadId
+            latestSaveScroll(idx, listState.firstVisibleItemScrollOffset, anchorId)
+        }
+    }
+
+    DisposableEffect(Unit) {
         onDispose {
             persistCurrentScroll()
         }
@@ -240,12 +291,19 @@ fun ConversationListScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             Surface(color = MaterialTheme.colorScheme.background) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
+                        .then(
+                            if (headerTitle.isNullOrBlank() || searchOpen) {
+                                Modifier.statusBarsPadding()
+                            } else {
+                                Modifier
+                            }
+                        )
                 ) {
                     if (!headerTitle.isNullOrBlank() && !searchOpen) {
                         TopAppBar(
@@ -264,6 +322,8 @@ fun ConversationListScreen(
                         placeholder = { Text("Search messages") },
                         singleLine = true,
                         shape = RoundedCornerShape(28.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                         leadingIcon = {
                             if (searchOpen) {
                                 IconButton(onClick = exitSearch) {
@@ -332,6 +392,9 @@ fun ConversationListScreen(
                 .padding(padding)
                 .imePadding()
         ) {
+            if (permissionBanner != null) {
+                permissionBanner()
+            }
             // Quick category filter chips (FlowRow wraps cleanly on narrow screens without conflicting with LazyColumn scroll assertions)
             FlowRow(
                 modifier = Modifier
@@ -483,10 +546,30 @@ fun ConversationListScreen(
         if (showNewMessageDialog) {
             var newNumber by remember { mutableStateOf("") }
             AlertDialog(
-                onDismissRequest = { showNewMessageDialog = false },
+                onDismissRequest = {
+                    showNewMessageDialog = false
+                    onDismissPendingComposeBody()
+                },
                 title = { Text("New Chat") },
                 text = {
                     Column {
+                        if (!pendingComposeBody.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp)
+                            ) {
+                                Text(
+                                    text = "Draft message: $pendingComposeBody",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
                         OutlinedTextField(
                             value = newNumber,
                             onValueChange = { newNumber = it },
@@ -519,7 +602,10 @@ fun ConversationListScreen(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { showNewMessageDialog = false }) {
+                    TextButton(onClick = {
+                        showNewMessageDialog = false
+                        onDismissPendingComposeBody()
+                    }) {
                         Text("Cancel")
                     }
                 }
@@ -527,10 +613,18 @@ fun ConversationListScreen(
         }
 
         if (conversationToDelete != null) {
+            val convo = conversationToDelete!!
+            val targetLabel = if (convo.contactName != convo.address && convo.contactName.isNotBlank()) {
+                "${convo.contactName} (${convo.address})"
+            } else {
+                convo.address.ifBlank { convo.contactName }
+            }
             AlertDialog(
                 onDismissRequest = { conversationToDelete = null },
                 title = { Text("Delete Conversation") },
-                text = { Text("Are you sure you want to delete this entire conversation?") },
+                text = {
+                    Text("Are you sure you want to delete your conversation with $targetLabel? This cannot be undone.")
+                },
                 confirmButton = {
                     Button(onClick = {
                         val threadId = conversationToDelete!!.threadId
@@ -784,15 +878,17 @@ private fun buildHighlightedSnippet(
     rawSnippet: String,
     highlightColor: Color
 ): AnnotatedString {
+    val startMarker = SmsIndexRepository.SNIPPET_HIGHLIGHT_START
+    val endMarker = SmsIndexRepository.SNIPPET_HIGHLIGHT_END
     return buildAnnotatedString {
         var i = 0
         while (i < rawSnippet.length) {
-            val openIdx = rawSnippet.indexOf('[', i)
+            val openIdx = rawSnippet.indexOf(startMarker, i)
             if (openIdx < 0) {
                 append(rawSnippet.substring(i))
                 break
             }
-            val closeIdx = rawSnippet.indexOf(']', openIdx + 1)
+            val closeIdx = rawSnippet.indexOf(endMarker, openIdx + startMarker.length)
             if (closeIdx < 0) {
                 append(rawSnippet.substring(i))
                 break
@@ -801,9 +897,9 @@ private fun buildHighlightedSnippet(
                 append(rawSnippet.substring(i, openIdx))
             }
             withStyle(SpanStyle(color = highlightColor, fontWeight = FontWeight.Bold)) {
-                append(rawSnippet.substring(openIdx + 1, closeIdx))
+                append(rawSnippet.substring(openIdx + startMarker.length, closeIdx))
             }
-            i = closeIdx + 1
+            i = closeIdx + endMarker.length
         }
     }
 }

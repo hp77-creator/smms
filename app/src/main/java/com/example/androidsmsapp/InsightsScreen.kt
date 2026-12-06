@@ -34,6 +34,7 @@ fun InsightsScreen(
     syncState: SyncUiState,
     timeframe: InsightsTimeframe,
     insightsState: InsightsUiState,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     bottomBar: @Composable () -> Unit = {},
     onTimeframeSelected: (InsightsTimeframe) -> Unit,
     onRescan: () -> Unit,
@@ -51,6 +52,7 @@ fun InsightsScreen(
     var pendingCleanupAction by remember { mutableStateOf<CleanupConfirmationType?>(null) }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("Insights") },
@@ -175,10 +177,31 @@ fun InsightsScreen(
             } else {
                 "Delete $count promotional ${if (count == 1) "message" else "messages"} from muted senders?"
             }
+            val previews = if (action == CleanupConfirmationType.EXPIRED_OTPS) {
+                insightsState.cleanupSummary.expiredOtpPreviews
+            } else {
+                emptyList()
+            }
             AlertDialog(
                 onDismissRequest = { pendingCleanupAction = null },
                 title = { Text(title) },
-                text = { Text(message) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(message)
+                        if (previews.isNotEmpty()) {
+                            Divider()
+                            previews.take(3).forEach { preview ->
+                                Text(
+                                    text = "• $preview",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                },
                 confirmButton = {
                     Button(onClick = {
                         pendingCleanupAction = null
@@ -568,12 +591,25 @@ private fun InboxHygieneCard(
                         modifier = Modifier.weight(1f),
                         onClick = { onTraiCategoryClick("T") }
                     )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     HygienePill(
                         label = "Service (-S)",
                         count = hygiene.serviceCount,
                         dotColor = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f),
                         onClick = { onTraiCategoryClick("S") }
+                    )
+                    HygienePill(
+                        label = "Govt (-G)",
+                        count = hygiene.govtCount,
+                        dotColor = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onTraiCategoryClick("G") }
                     )
                 }
 

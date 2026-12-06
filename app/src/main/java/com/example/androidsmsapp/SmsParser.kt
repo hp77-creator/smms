@@ -64,6 +64,14 @@ object SmsParser {
         "\\b(\\d{4,8})\\s+is\\s+(?:your|the)\\s+(?:otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code|login\\s+code|mpin|passcode|auth\\s+code)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val OTP_SECURITY_WARNING_REGEX = Regex(
+        "\\b(?:never|do\\s+not|don'?t)\\s+(?:ever\\s+)?(?:share|disclose|forward)\\s+(?:this\\s+|your\\s+|the\\s+)?(?:otp|pin|mpin|cvv|passcode|password)\\b[^.!\\n]*",
+        RegexOption.IGNORE_CASE
+    )
+    private val IGNORE_IF_PAID_REGEX = Regex(
+        "\\b(?:kindly\\s+|please\\s+)?(?:ignore|disregard)\\s+if\\s+(?:already\\s+)?paid\\b[^.!\\n]*",
+        RegexOption.IGNORE_CASE
+    )
 
     private val FAILED_TXN_REGEX = Regex(
         "\\b(?:failed|declined|unsuccessful|rejected|could\\s+not\\s+be\\s+processed|insufficient\\s+(?:funds|balance)|reversed|cancelled|canceled)\\b",
@@ -133,9 +141,23 @@ object SmsParser {
     )
 
     private val MERCHANT_PHRASE_REGEX = Regex(
-        "(?:(?:\\bat\\b|\\bto\\b|\\btowards\\b|\\binfo[:\\s]*|\\bmerchant[:\\s]*|\\bpaid\\s+to\\b|\\btransfer\\s+to\\b)\\s+|(?:^|\\s)@)([A-Za-z0-9][A-Za-z0-9 &._*/@-]{1,40}?)(?=\\s+(?:on\\b|via\\b|using\\b|through\\b|ref\\b|utr\\b|avl\\b|bal\\b|lmt\\b|not\\s+you\\b|if\\s+not\\b|\\d{2}[-/]\\d{2})|[.,;(]|$)",
+        "(?:(?:\\bat\\b|\\bto\\b|\\btowards\\b|\\binfo[:\\s]*|\\bmerchant[:\\s]*|\\bpaid\\s+to\\b|\\btransfer\\s+to\\b)\\s+|(?:^|\\s)@)([A-Za-z0-9][A-Za-z0-9 &._*/@-]{1,40}?)(?=\\s+(?:at\\b|on\\b|via\\b|using\\b|through\\b|ref\\b|utr\\b|avl\\b|bal\\b|lmt\\b|not\\s+you\\b|if\\s+not\\b|\\d{2}[-/]\\d{2})|[.,;(]|$)",
         RegexOption.IGNORE_CASE
     )
+    private val UPI_RAIL_REGEX = Regex("(?:\\b|@)upi(?:\\b|[_\\-/])", RegexOption.IGNORE_CASE)
+    private val CC_RAIL_REGEX = Regex("\\b(?:cc|blkcc)\\b", RegexOption.IGNORE_CASE)
+    private val DC_RAIL_REGEX = Regex("\\bdc\\b", RegexOption.IGNORE_CASE)
+    private val MERCHANT_PREFIX_STRIP_REGEX = Regex(
+        "^(?:@|(?:vpa|upi|imps|neft|rtgs)[_\\-/:\\s]+)+",
+        RegexOption.IGNORE_CASE
+    )
+    private val MASKED_TOKEN_REGEX = Regex("^[x*]+\\d{4}$", RegexOption.IGNORE_CASE)
+    private val TIME_EXPR_REGEX = Regex(
+        "^\\d{1,2}(?::\\d{2}(?::\\d{2})?)?\\s*(?:am|pm|hrs?)?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val STAR_UNDERSCORE_REGEX = Regex("[*_]+")
+    private val MULTI_WHITESPACE_REGEX = Regex("\\s+")
 
     private val PROMO_KEYWORD_REGEX = Regex(
         "\\b(?:offer|discount|%\\s*off|flat\\s+off|sale|coupon|promo\\s*code|apply\\s+now|win\\s+|hurry|limited\\s+period|unsubscribe|opt[-\\s]?out)\\b",
@@ -191,8 +213,13 @@ object SmsParser {
             )
         }
 
-        // 2. Failed/declined transactions should not count toward spend totals.
-        if (FAILED_TXN_REGEX.containsMatchIn(trimmedBody)) {
+        // Ignore boilerplate reminders like "Ignore if already paid" when deciding debit/credit verbs.
+        val evalBody = IGNORE_IF_PAID_REGEX.replace(trimmedBody, " ").trim()
+        val hasDebitVerb = DEBIT_VERB_REGEX.containsMatchIn(evalBody)
+        val hasCreditVerb = CREDIT_VERB_REGEX.containsMatchIn(evalBody)
+
+        // 2. Failed/declined transactions should not count toward spend totals unless a credit/refund succeeded.
+        if (FAILED_TXN_REGEX.containsMatchIn(evalBody) && !hasCreditVerb) {
             return ParsedSms(
                 traiCategory = traiCategory,
                 isOtp = false,
@@ -210,8 +237,6 @@ object SmsParser {
 
         // 3. Bill/statement reminders: track due amount for Recurring & Bills, not as new debit spend
         // unless it explicitly states an executed debit.
-        val hasDebitVerb = DEBIT_VERB_REGEX.containsMatchIn(trimmedBody)
-        val hasCreditVerb = CREDIT_VERB_REGEX.containsMatchIn(trimmedBody)
         if (isBillReminder && !hasDebitVerb && !hasCreditVerb) {
             val dueAmountPaise = extractPrimaryAmountPaise(trimmedBody, txnType = null)
             return ParsedSms(
@@ -290,12 +315,15 @@ object SmsParser {
     }
 
     private fun detectOtp(body: String): Boolean {
-        return OTP_KEYWORD_REGEX.containsMatchIn(body) && OTP_DIGITS_REGEX.containsMatchIn(body)
+        val withoutSecurityWarning = OTP_SECURITY_WARNING_REGEX.replace(body, " ")
+        return OTP_KEYWORD_REGEX.containsMatchIn(withoutSecurityWarning) &&
+            OTP_DIGITS_REGEX.containsMatchIn(withoutSecurityWarning)
     }
 
-    fun extractOtpCode(sender: String, body: String): String? {
-        if (!detectOtp(body)) return null
-        val cleaned = CURRENCY_AMOUNT_REGEX.replace(body, " ")
+    fun extractOtpCode(body: String): String? {
+        val withoutSecurityWarning = OTP_SECURITY_WARNING_REGEX.replace(body, " ")
+        if (!detectOtp(withoutSecurityWarning)) return null
+        val cleaned = CURRENCY_AMOUNT_REGEX.replace(withoutSecurityWarning, " ")
             .let { CARD_LAST4_REGEX.replace(it, " ") }
 
         OTP_BEFORE_KEYWORD_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { return it }
@@ -311,9 +339,9 @@ object SmsParser {
     private fun detectPaymentRail(body: String, vpa: String?): PaymentRail? {
         val lower = body.lowercase(Locale.ROOT)
         return when {
-            vpa != null || Regex("(?:\\b|@)upi(?:\\b|[_\\-/])", RegexOption.IGNORE_CASE).containsMatchIn(body) -> PaymentRail.UPI
-            lower.contains("credit card") || Regex("\\b(?:cc|blkcc)\\b").containsMatchIn(lower) -> PaymentRail.CC
-            lower.contains("debit card") || Regex("\\bdc\\b").containsMatchIn(lower) ||
+            vpa != null || UPI_RAIL_REGEX.containsMatchIn(body) -> PaymentRail.UPI
+            lower.contains("credit card") || CC_RAIL_REGEX.containsMatchIn(lower) -> PaymentRail.CC
+            lower.contains("debit card") || DC_RAIL_REGEX.containsMatchIn(lower) ||
                 lower.contains("atm") || lower.contains("pos ") -> PaymentRail.DC
             lower.contains("neft") || lower.contains("imps") || lower.contains("rtgs") ||
                 lower.contains("netbanking") || lower.contains("net banking") ||
@@ -381,14 +409,15 @@ object SmsParser {
     }
 
     private fun stripMerchantPrefix(raw: String): String =
-        raw.replace(Regex("^(?:@|(?:vpa|upi|imps|neft|rtgs)[_\\-/:\\s]+)+", RegexOption.IGNORE_CASE), "").trim()
+        MERCHANT_PREFIX_STRIP_REGEX.replace(raw, "").trim()
 
     private fun isPlausibleMerchant(candidate: String): Boolean {
         if (candidate.isEmpty()) return false
-        // Reject pure phone/helpline numbers (e.g. 9840909000, 56767) and masked account/card tokens
+        // Reject pure phone/helpline numbers (e.g. 9840909000, 56767), time tokens ("10 pm"), and masked tokens
         if (!candidate.any { it.isLetter() }) return false
+        if (TIME_EXPR_REGEX.matches(candidate)) return false
         val lower = candidate.lowercase(Locale.ROOT)
-        if (Regex("^[x*]+\\d{4}$").matches(lower)) return false
+        if (MASKED_TOKEN_REGEX.matches(lower)) return false
         if (
             lower.startsWith("your ") ||
             lower.startsWith("a/c") ||
@@ -417,9 +446,8 @@ object SmsParser {
     }
 
     internal fun normalizeMerchant(raw: String): String {
-        val cleaned = stripMerchantPrefix(raw)
-            .replace(Regex("[*_]+"), " ")
-            .replace(Regex("\\s+"), " ")
+        val cleaned = STAR_UNDERSCORE_REGEX.replace(stripMerchantPrefix(raw), " ")
+            .let { MULTI_WHITESPACE_REGEX.replace(it, " ") }
             .trim()
         if (cleaned.isEmpty()) return raw
         findCanonicalMerchantAlias(cleaned)?.let { return it }

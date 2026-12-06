@@ -8,19 +8,26 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import androidx.core.app.RemoteInput
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class NotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val pendingResult: PendingResult? = goAsync()
         val appContext = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val handler = CoroutineExceptionHandler { _, _ -> }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + handler).launch {
             try {
-                handleAction(appContext, intent)
+                withTimeoutOrNull(8_500L) {
+                    handleAction(appContext, intent)
+                }
             } finally {
                 pendingResult?.finish()
             }
@@ -44,16 +51,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 ACTION_COPY_OTP -> {
                     val otpCode = intent.getStringExtra(NotificationHelper.EXTRA_OTP_CODE).orEmpty()
                     if (otpCode.isNotEmpty()) {
-                        val copyBlock = {
-                            val clipboard = context.getSystemService(ClipboardManager::class.java)
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otpCode))
-                            Unit
-                        }
-                        if (Looper.myLooper() != null) {
-                            copyBlock()
-                        } else {
-                            Handler(Looper.getMainLooper()).post { copyBlock() }
-                        }
+                        copyOtpToClipboard(context, otpCode)
                     }
                     SmsRepository.markThreadAsRead(context, threadId)
                     NotificationHelper.cancelThreadNotification(context, threadId)
@@ -71,6 +69,28 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         NotificationHelper.cancelThreadNotification(context, threadId)
                     }
                 }
+            }
+        }
+
+        private fun copyOtpToClipboard(context: Context, otpCode: String) {
+            val copyAction = {
+                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("OTP", otpCode))
+                Unit
+            }
+            if (Looper.myLooper() != null) {
+                copyAction()
+            } else {
+                // On real background threads, synchronize before goAsync().finish() returns.
+                val latch = CountDownLatch(1)
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        copyAction()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(1_000L, TimeUnit.MILLISECONDS)
             }
         }
     }

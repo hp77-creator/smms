@@ -5,10 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class SmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -27,13 +29,19 @@ class SmsReceiver : BroadcastReceiver() {
                 .append(message.messageBody.orEmpty())
         }
         val messagesBySender = groupedBodies.mapValues { it.value.toString() }
-        val timestamp = System.currentTimeMillis()
+        val pduTimestamp = messages.maxOfOrNull { it.timestampMillis }?.takeIf { it > 0L }
+            ?: System.currentTimeMillis()
 
         val pendingResult: PendingResult? = goAsync()
         val appContext = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            Log.e("SmsReceiver", "Error handling incoming SMS", throwable)
+        }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + handler).launch {
             try {
-                processIncomingSms(appContext, messagesBySender, timestamp)
+                withTimeoutOrNull(8_500L) {
+                    processIncomingSms(appContext, messagesBySender, pduTimestamp)
+                }
             } finally {
                 pendingResult?.finish()
             }
@@ -48,11 +56,12 @@ class SmsReceiver : BroadcastReceiver() {
         ) {
             for ((address, body) in messagesBySender) {
                 Log.d("SmsReceiver", "Received SMS from: $address")
-                val threadId = SmsRepository.getOrCreateThreadId(context, address)
-                val isViewingThread = ActiveChatTracker.activeThreadId.value == threadId
+                val safeAddress = address.ifBlank { "Unknown" }
+                val threadId = SmsRepository.getOrCreateThreadId(context, safeAddress)
+                val isViewingThread = threadId != -1L && ActiveChatTracker.activeThreadId.value == threadId
                 val inserted = SmsRepository.insertIncomingSms(
                     context = context,
-                    address = address,
+                    address = safeAddress,
                     body = body,
                     timestamp = timestamp,
                     read = if (isViewingThread) 1 else 0
@@ -63,22 +72,26 @@ class SmsReceiver : BroadcastReceiver() {
                         context = context,
                         id = inserted.messageId,
                         threadId = inserted.threadId,
-                        sender = address,
+                        sender = safeAddress,
                         body = body,
                         timestamp = timestamp,
                         isIncoming = true
                     )
                 }
 
-                val isMuted = SmsIndexRepository.isSenderMuted(context, address)
+                val isMuted = SmsIndexRepository.isSenderMuted(context, safeAddress)
                 if (!isViewingThread && !isMuted) {
-                    val senderName = getContactName(context, address)
-                    val unreadMessages = SmsRepository.getUnreadInboxMessages(context, threadId)
-                    val otpCode = SmsParser.extractOtpCode(address, body)
+                    val senderName = getContactName(context, safeAddress)
+                    val unreadMessages = if (threadId != -1L) {
+                        SmsRepository.getUnreadInboxMessages(context, threadId)
+                    } else {
+                        emptyList()
+                    }
+                    val otpCode = SmsParser.extractOtpCode(body)
                     NotificationHelper.showIncomingSmsNotification(
                         context = context,
                         threadId = threadId,
-                        address = address,
+                        address = safeAddress,
                         senderName = senderName,
                         messageBody = body,
                         timestamp = timestamp,

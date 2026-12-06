@@ -2,18 +2,21 @@ package com.example.androidsmsapp
 
 import android.content.Intent
 import android.net.Uri
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 data class SmsLaunchTarget(
     val threadId: Long? = null,
     val address: String? = null,
-    val initialBody: String? = null
+    val initialBody: String? = null,
+    val recipients: List<String> = emptyList()
 )
 
 private val SMS_URI_SCHEMES = setOf("sms", "smsto", "mms", "mmsto")
 private val EXTERNAL_SMS_ACTIONS = setOf(Intent.ACTION_SENDTO, Intent.ACTION_VIEW, Intent.ACTION_SEND)
 
 /**
- * Extracts a target chat thread/recipient and optional draft body from either
+ * Extracts a target chat thread/recipients and optional draft body from either
  * an internal notification deep link or an external Phone/Contacts/Browser SMS intent.
  */
 fun parseSmsLaunchIntent(intent: Intent?): SmsLaunchTarget? {
@@ -46,7 +49,8 @@ fun parseSmsLaunchIntent(intent: Intent?): SmsLaunchTarget? {
         .ifBlank { intent.getStringExtra("address").orEmpty().trim() }
         .ifBlank { intent.getStringExtra(Intent.EXTRA_PHONE_NUMBER).orEmpty().trim() }
 
-    val recipient = sanitizeRecipient(rawRecipient)
+    val recipients = parseRecipients(rawRecipient)
+    val address = recipients.firstOrNull()
 
     val bodyFromQuery = if (hasSmsScheme && rawSsp.contains('?')) {
         parseQueryBody(rawSsp.substringAfter('?'))
@@ -58,34 +62,47 @@ fun parseSmsLaunchIntent(intent: Intent?): SmsLaunchTarget? {
         ?: intent.getStringExtra("sms_body")?.takeIf { it.isNotEmpty() }
         ?: intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() }
 
-    if (recipient.isNullOrBlank()) return null
+    if (address.isNullOrBlank() && draftBody.isNullOrBlank()) return null
 
     return SmsLaunchTarget(
         threadId = null,
-        address = recipient,
-        initialBody = draftBody
+        address = address,
+        initialBody = draftBody,
+        recipients = recipients
     )
 }
 
-private fun sanitizeRecipient(raw: String): String? {
-    if (raw.isBlank()) return null
-    val first = raw.substringBefore(',').substringBefore(';').trim()
-    if (first.isEmpty()) return null
-    return if (first.any { it.isLetter() }) {
-        first
-    } else {
-        first.replace(Regex("[^0-9+*#]"), "").ifBlank { first }
-    }
+internal fun parseRecipients(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    return raw.split(',', ';')
+        .mapNotNull { part ->
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) return@mapNotNull null
+            if (trimmed.any { it.isLetter() }) {
+                trimmed
+            } else {
+                trimmed.replace(Regex("[^0-9+*#]"), "").ifBlank { trimmed }
+            }
+        }
+        .distinct()
 }
 
 private fun parseQueryBody(query: String): String? {
     for (param in query.split('&')) {
         val eqIdx = param.indexOf('=')
         if (eqIdx <= 0) continue
-        val key = Uri.decode(param.substring(0, eqIdx))
+        val key = decodeQueryComponent(param.substring(0, eqIdx))
         if (key == "body") {
-            return Uri.decode(param.substring(eqIdx + 1))
+            return decodeQueryComponent(param.substring(eqIdx + 1))
         }
     }
     return null
+}
+
+private fun decodeQueryComponent(raw: String): String {
+    return try {
+        URLDecoder.decode(raw, StandardCharsets.UTF_8.name())
+    } catch (e: IllegalArgumentException) {
+        Uri.decode(raw.replace('+', ' '))
+    }
 }

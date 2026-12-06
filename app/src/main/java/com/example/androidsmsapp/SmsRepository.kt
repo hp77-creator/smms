@@ -569,34 +569,61 @@ object SmsRepository {
         address: String,
         body: String,
         subscriptionId: Int? = null
-    ) = withContext(Dispatchers.IO) {
-        val smsManager = resolveSmsManager(context, subscriptionId)
-        smsManager?.sendTextMessage(address, null, body, null, null)
+    ): Boolean = withContext(Dispatchers.IO) {
+        val smsManager = resolveSmsManager(context, subscriptionId) ?: return@withContext false
+        val targets = parseRecipients(address).ifEmpty { listOf(address.trim()).filter { it.isNotEmpty() } }
+        if (targets.isEmpty() || body.isBlank()) return@withContext false
 
-        val timestamp = System.currentTimeMillis()
-        val values = ContentValues().apply {
-            put(Telephony.Sms.ADDRESS, address)
-            put(Telephony.Sms.BODY, body)
-            put(Telephony.Sms.DATE, timestamp)
-            put(Telephony.Sms.READ, 1)
-            put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
-        }
-        val insertedUri = context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
-        if (SmsIndexRepository.isInitialSyncDone(context)) {
-            val messageId = insertedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
-            if (messageId != null && messageId > 0L) {
-                val threadId = Telephony.Threads.getOrCreateThreadId(context, address)
-                SmsIndexRepository.indexMessage(
-                    context = context,
-                    id = messageId,
-                    threadId = threadId,
-                    sender = address,
-                    body = body,
-                    timestamp = timestamp,
-                    isIncoming = false
-                )
+        var anySent = false
+        for (recipient in targets) {
+            val dispatched = try {
+                val parts = if (body.length > 70) {
+                    runCatching { smsManager.divideMessage(body) }.getOrNull()
+                        ?: if (body.length > 160) ArrayList(body.chunked(153)) else null
+                } else {
+                    null
+                }
+                if (parts != null && parts.size > 1) {
+                    smsManager.sendMultipartTextMessage(recipient, null, parts, null, null)
+                } else {
+                    smsManager.sendTextMessage(recipient, null, body, null, null)
+                }
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to send SMS to $recipient", e)
+                false
+            }
+            if (!dispatched) continue
+            anySent = true
+
+            val timestamp = System.currentTimeMillis()
+            val values = ContentValues().apply {
+                put(Telephony.Sms.ADDRESS, recipient)
+                put(Telephony.Sms.BODY, body)
+                put(Telephony.Sms.DATE, timestamp)
+                put(Telephony.Sms.READ, 1)
+                put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
+            }
+            val insertedUri = context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
+            if (SmsIndexRepository.isInitialSyncDone(context)) {
+                val messageId = insertedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
+                if (messageId != null && messageId > 0L) {
+                    val threadId = safeGetOrCreateThreadId(context, recipient)
+                    if (threadId != -1L) {
+                        SmsIndexRepository.indexMessage(
+                            context = context,
+                            id = messageId,
+                            threadId = threadId,
+                            sender = recipient,
+                            body = body,
+                            timestamp = timestamp,
+                            isIncoming = false
+                        )
+                    }
+                }
             }
         }
+        anySent
     }
 
     private fun resolveSmsManager(context: Context, subscriptionId: Int?): SmsManager? {
@@ -633,7 +660,7 @@ object SmsRepository {
         }
         val insertedUri = context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
         val messageId = insertedUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
-        val threadId = Telephony.Threads.getOrCreateThreadId(context, address)
+        val threadId = safeGetOrCreateThreadId(context, address)
         InsertedSms(messageId = messageId, threadId = threadId)
     }
 
@@ -678,7 +705,17 @@ object SmsRepository {
     }
 
     suspend fun getOrCreateThreadId(context: Context, address: String): Long = withContext(Dispatchers.IO) {
-        Telephony.Threads.getOrCreateThreadId(context, address)
+        safeGetOrCreateThreadId(context, address)
+    }
+
+    private fun safeGetOrCreateThreadId(context: Context, address: String): Long {
+        val safeAddr = address.trim().ifEmpty { "Unknown" }
+        return try {
+            Telephony.Threads.getOrCreateThreadId(context, safeAddr)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to resolve threadId for $safeAddr", e)
+            -1L
+        }
     }
 
     suspend fun deleteConversation(context: Context, threadId: Long) = withContext(Dispatchers.IO) {

@@ -467,13 +467,10 @@ class MainActivityBehaviourTest {
         val roleManager = app.getSystemService(RoleManager::class.java)
         shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
         val now = System.currentTimeMillis()
-        val prevMonthMid = java.util.Calendar.getInstance().apply {
-            timeInMillis = now
-            add(java.util.Calendar.MONTH, -1)
-            set(java.util.Calendar.DAY_OF_MONTH, 15)
-        }.timeInMillis
+        val prevWindow = SmsIndexRepository.computePreviousPeriodWindowMs(InsightsTimeframe.THIS_MONTH, now)!!
+        val prevMonthMid = prevWindow.first + ((prevWindow.second - prevWindow.first) / 2L)
 
-        // Current month spend Rs. 1,500 vs previous month Rs. 1,000 -> +50% vs prev
+        // Current month spend Rs. 1,500 vs previous month MTD Rs. 1,000 -> +50% vs prev
         smsProvider.seedMessage(
             "AD-HDFCBK-S",
             "Rs. 1,500.00 debited via UPI to swiggy@icici.",
@@ -495,6 +492,13 @@ class MainActivityBehaviourTest {
             type = Telephony.Sms.MESSAGE_TYPE_INBOX,
             threadId = 20L
         )
+        smsProvider.seedMessage(
+            "IN-GOVIND-G",
+            "Your passport appointment is scheduled.",
+            date = now - 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 30L
+        )
 
         ActivityScenario.launch(MainActivity::class.java).use {
             composeRule.waitUntil(timeoutMillis = 5000) {
@@ -511,6 +515,9 @@ class MainActivityBehaviourTest {
             composeRule.onNodeWithContentDescription("Export CSV").assertIsDisplayed()
             composeRule.onNodeWithText("+50% vs prev").assertIsDisplayed()
 
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Govt (-G)"))
+            composeRule.onNodeWithText("Govt (-G)").assertIsDisplayed()
+
             composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Clean 1 expired OTPs"))
             composeRule.onNodeWithText("Clean 1 expired OTPs").performClick()
             composeRule.onNodeWithText("Delete Expired OTPs").assertIsDisplayed()
@@ -522,6 +529,72 @@ class MainActivityBehaviourTest {
                 composeRule.onAllNodesWithText("Clean 1 expired OTPs").fetchSemanticsNodes().isEmpty()
             }
             composeRule.onNodeWithText("Clean 1 expired OTPs").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h915dp")
+    fun insightsRescan_keepsDashboardVisibleAndDrillDownRefreshesAfterDeletingMessage() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        val now = System.currentTimeMillis()
+        smsProvider.seedMessage(
+            "AD-HDFCBK-S",
+            "Rs. 500.00 debited via UPI to swiggy@icici.",
+            date = now - 1000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 10L
+        )
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Insights").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Insights").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("Swiggy").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Rescan should preserve the dashboard instead of wiping back to setup card
+            composeRule.onNodeWithContentDescription("Rescan messages").performClick()
+            composeRule.onNodeWithText("Spend Overview").assertIsDisplayed()
+
+            // Wait for rescan completion and open Swiggy drill-down -> open chat -> delete message -> back
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("Swiggy").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Swiggy").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Rs. 500.00 debited via UPI to swiggy@icici.")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Rs. 500.00 debited via UPI to swiggy@icici.").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Type a message").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Rs. 500.00 debited via UPI to swiggy@icici.")
+                .performTouchInput { longClick() }
+            composeRule.onNodeWithText("Delete").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Rs. 500.00 debited via UPI to swiggy@icici.")
+                    .fetchSemanticsNodes().isEmpty()
+            }
+
+            composeRule.onNodeWithContentDescription("Back").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithText("No matching messages").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("No matching messages").assertIsDisplayed()
         }
     }
 }
