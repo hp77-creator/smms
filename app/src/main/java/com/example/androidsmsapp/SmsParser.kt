@@ -1,0 +1,425 @@
+package com.example.androidsmsapp
+
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.util.Locale
+
+enum class TraiCategory(val code: String) {
+    PROMOTIONAL("P"),
+    SERVICE("S"),
+    TRANSACTIONAL("T"),
+    GOVERNMENT("G");
+
+    companion object {
+        fun fromCode(code: String?): TraiCategory? =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+    }
+}
+
+enum class TxnType {
+    DEBIT,
+    CREDIT
+}
+
+enum class PaymentRail {
+    UPI,
+    CC,
+    DC,
+    NETBANKING
+}
+
+data class ParsedSms(
+    val traiCategory: String? = null,
+    val isOtp: Boolean = false,
+    val txnType: String? = null,
+    val amountPaise: Long? = null,
+    val paymentRail: String? = null,
+    val merchant: String? = null,
+    val isBillReminder: Boolean = false,
+    val isRecurring: Boolean = false,
+    val metadataJson: String? = null,
+    val needsAiClassification: Boolean = false
+)
+
+/**
+ * Deterministic, zero-dependency parser for Indian A2P headers (-P/-S/-T/-G),
+ * OTPs, UPI/Card/Bank transactions, bill reminders, and recurring mandates.
+ */
+object SmsParser {
+
+    // Indian A2P DLT sender formats like AD-HDFCBK-S, AX-SWIGGY-P, JD-ICICIB-T, VM-MYGOVT-G
+    private val TRAI_SUFFIX_REGEX = Regex("^[A-Za-z0-9]{2}-[A-Za-z0-9]{2,12}-([PSTG])$", RegexOption.IGNORE_CASE)
+    private val A2P_HEADER_REGEX = Regex("^[A-Za-z]{2}-[A-Za-z0-9]{2,15}(?:-[PSTG])?$", RegexOption.IGNORE_CASE)
+
+    private val OTP_KEYWORD_REGEX = Regex(
+        "\\b(?:otp|one[-\\s]?time\\s+password|verification\\s+code|security\\s+code|login\\s+code|mpin|pin\\s+is|passcode|auth\\s+code)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val OTP_DIGITS_REGEX = Regex("\\b\\d{4,8}\\b")
+
+    private val FAILED_TXN_REGEX = Regex(
+        "\\b(?:failed|declined|unsuccessful|rejected|could\\s+not\\s+be\\s+processed|insufficient\\s+(?:funds|balance)|reversed|cancelled|canceled)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val BILL_REMINDER_REGEX = Regex(
+        "\\b(?:statement\\s+(?:generated|is\\s+ready|due)|total\\s+(?:amount\\s+)?due|min(?:imum)?\\s+(?:amount\\s+)?due|bill\\s+(?:of|is)\\s+due|payment\\s+due|due\\s+(?:on|by|date)|auto[-\\s]?debit\\s+scheduled|upcoming\\s+emi)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val RECURRING_REGEX = Regex(
+        "\\b(?:emi|e-?mandate|mandate|auto[-\\s]?pay|autopay|auto[-\\s]?debit|nach|standing\\s+instruction|subscription|sip)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DEBIT_VERB_REGEX = Regex(
+        "\\b(?:debited|spent|paid|sent|withdrawn|charged|deducted|purchase\\s+of|txn\\s+of|transferred)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CREDIT_VERB_REGEX = Regex(
+        "\\b(?:credited|received|deposited|refund(?:ed)?|cashback|reversed\\s+to)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Currency amount patterns: Rs. 1,234.50 | Rs 500 | INR 10,000 | ₹499.00
+    private val CURRENCY_AMOUNT_REGEX = Regex(
+        "(?:rs\\.?|inr|₹)\\s*([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Balance / limit phrases to exclude when extracting transaction amount
+    private val BALANCE_CONTEXT_REGEX = Regex(
+        "(?:avl\\.?\\s*bal(?:ance)?|available\\s+(?:bal(?:ance)?|limit)|total\\s+bal(?:ance)?|closing\\s+bal(?:ance)?|bal\\s*(?:is|:)|credit\\s+limit)\\s*(?:is|:)?\\s*(?:rs\\.?|inr|₹)?\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DEBIT_AMOUNT_REGEX = Regex(
+        "(?:debited(?:\\s+(?:by|with|for))?|spent|paid|sent|withdrawn|charged|deducted|purchase\\s+of|txn\\s+of|transferred)\\s*(?:by|with|for|of)?\\s*(?:rs\\.?|inr|₹)\\s*([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CREDIT_AMOUNT_REGEX = Regex(
+        "(?:credited(?:\\s+(?:by|with|for))?|received|deposited|refund(?:ed)?(?:\\s+of)?|cashback\\s+of)\\s*(?:by|with|for|of)?\\s*(?:rs\\.?|inr|₹)\\s*([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val UPI_VPA_REGEX = Regex(
+        "\\b([a-zA-Z0-9.\\-_]{2,}@[a-zA-Z0-9]{2,})\\b"
+    )
+
+    private val CARD_LAST4_REGEX = Regex(
+        "(?:card|a/c|acct|account)?\\s*(?:ending(?:\\s+with)?|no\\.?\\s*|xx+|\\*+)\\s*(\\d{4})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val DUE_DATE_REGEX = Regex(
+        "\\b(?:due\\s+(?:on|by|date)\\s*[:\\-]?\\s*)([0-9]{1,2}[-/\\s][A-Za-z0-9]{2,9}(?:[-/\\s][0-9]{2,4})?)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val MERCHANT_PHRASE_REGEX = Regex(
+        "(?:\\bat\\b|\\bto\\b|\\btowards\\b|\\binfo[:\\s]+|\\bmerchant[:\\s]+|\\bpaid\\s+to\\b|\\btransfer\\s+to\\b)\\s+([A-Za-z0-9][A-Za-z0-9 &._*/@-]{1,40}?)(?=\\s+(?:on\\b|via\\b|using\\b|through\\b|ref\\b|utr\\b|avl\\b|bal\\b|not\\s+you\\b|if\\s+not\\b|\\d{2}[-/]\\d{2})|[.,;(]|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PROMO_KEYWORD_REGEX = Regex(
+        "\\b(?:offer|discount|%\\s*off|flat\\s+off|sale|coupon|promo\\s*code|apply\\s+now|win\\s+|hurry|limited\\s+period|unsubscribe|opt[-\\s]?out)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val KNOWN_MERCHANT_ALIASES = mapOf(
+        "amzn" to "Amazon",
+        "amazon" to "Amazon",
+        "amazonpay" to "Amazon Pay",
+        "swiggy" to "Swiggy",
+        "zomato" to "Zomato",
+        "uber" to "Uber",
+        "ola" to "Ola",
+        "flipkart" to "Flipkart",
+        "blinkit" to "Blinkit",
+        "zepto" to "Zepto",
+        "bigbasket" to "BigBasket",
+        "netflix" to "Netflix",
+        "spotify" to "Spotify",
+        "airtel" to "Airtel",
+        "jio" to "Jio",
+        "bms" to "BookMyShow",
+        "bookmyshow" to "BookMyShow",
+        "irctc" to "IRCTC",
+        "dmart" to "DMart",
+        "nykaa" to "Nykaa",
+        "myntra" to "Myntra",
+        "phonepe" to "PhonePe",
+        "gpay" to "Google Pay",
+        "paytm" to "Paytm",
+        "cred" to "CRED"
+    )
+
+    fun parse(sender: String, body: String, isIncoming: Boolean = true): ParsedSms {
+        val trimmedSender = sender.trim()
+        val trimmedBody = body.trim()
+
+        val traiCategory = extractTraiCategory(trimmedSender)
+        val isA2p = traiCategory != null || A2P_HEADER_REGEX.matches(trimmedSender)
+        val isOtp = detectOtp(trimmedBody)
+        val cardLast4 = CARD_LAST4_REGEX.find(trimmedBody)?.groupValues?.getOrNull(1)
+        val avlBalPaise = extractBalancePaise(trimmedBody)
+        val vpa = UPI_VPA_REGEX.find(trimmedBody)?.groupValues?.getOrNull(1)
+
+        // 1. OTPs take precedence so "OTP for txn of Rs 5000" is never logged as spend.
+        if (isOtp) {
+            return ParsedSms(
+                traiCategory = traiCategory,
+                isOtp = true,
+                metadataJson = buildMetadata(cardLast4 = cardLast4, avlBalPaise = avlBalPaise, vpa = vpa),
+                needsAiClassification = false
+            )
+        }
+
+        // 2. Failed/declined transactions should not count toward spend totals.
+        if (FAILED_TXN_REGEX.containsMatchIn(trimmedBody)) {
+            return ParsedSms(
+                traiCategory = traiCategory,
+                isOtp = false,
+                paymentRail = detectPaymentRail(trimmedBody, vpa)?.name,
+                merchant = extractMerchant(trimmedBody, vpa, trimmedSender),
+                metadataJson = buildMetadata(cardLast4 = cardLast4, avlBalPaise = avlBalPaise, vpa = vpa, failed = true),
+                needsAiClassification = false
+            )
+        }
+
+        val isRecurring = RECURRING_REGEX.containsMatchIn(trimmedBody)
+        val isBillReminder = BILL_REMINDER_REGEX.containsMatchIn(trimmedBody)
+        val paymentRail = detectPaymentRail(trimmedBody, vpa)
+        val dueDate = DUE_DATE_REGEX.find(trimmedBody)?.groupValues?.getOrNull(1)?.trim()
+
+        // 3. Bill/statement reminders: track due amount for Recurring & Bills, not as new debit spend
+        // unless it explicitly states an executed debit.
+        val hasDebitVerb = DEBIT_VERB_REGEX.containsMatchIn(trimmedBody)
+        val hasCreditVerb = CREDIT_VERB_REGEX.containsMatchIn(trimmedBody)
+        if (isBillReminder && !hasDebitVerb && !hasCreditVerb) {
+            val dueAmountPaise = extractPrimaryAmountPaise(trimmedBody, txnType = null)
+            return ParsedSms(
+                traiCategory = traiCategory,
+                isOtp = false,
+                txnType = null,
+                amountPaise = dueAmountPaise,
+                paymentRail = paymentRail?.name,
+                merchant = extractMerchant(trimmedBody, vpa, trimmedSender),
+                isBillReminder = true,
+                isRecurring = isRecurring || dueAmountPaise != null,
+                metadataJson = buildMetadata(
+                    cardLast4 = cardLast4,
+                    avlBalPaise = avlBalPaise,
+                    vpa = vpa,
+                    dueDate = dueDate
+                ),
+                needsAiClassification = false
+            )
+        }
+
+        // 4. Financial debit / credit transaction
+        val txnType = when {
+            hasDebitVerb && !hasCreditVerb -> TxnType.DEBIT
+            hasCreditVerb && !hasDebitVerb -> TxnType.CREDIT
+            hasDebitVerb && hasCreditVerb -> {
+                val debitIdx = DEBIT_VERB_REGEX.find(trimmedBody)?.range?.first ?: Int.MAX_VALUE
+                val creditIdx = CREDIT_VERB_REGEX.find(trimmedBody)?.range?.first ?: Int.MAX_VALUE
+                if (debitIdx <= creditIdx) TxnType.DEBIT else TxnType.CREDIT
+            }
+            else -> null
+        }
+
+        val amountPaise = if (txnType != null) {
+            extractPrimaryAmountPaise(trimmedBody, txnType)
+        } else {
+            null
+        }
+
+        if (txnType != null && amountPaise != null) {
+            return ParsedSms(
+                traiCategory = traiCategory,
+                isOtp = false,
+                txnType = txnType.name,
+                amountPaise = amountPaise,
+                paymentRail = paymentRail?.name,
+                merchant = extractMerchant(trimmedBody, vpa, trimmedSender),
+                isBillReminder = false,
+                isRecurring = isRecurring,
+                metadataJson = buildMetadata(
+                    cardLast4 = cardLast4,
+                    avlBalPaise = avlBalPaise,
+                    vpa = vpa,
+                    dueDate = dueDate
+                ),
+                needsAiClassification = false
+            )
+        }
+
+        // 5. Fallback / ambiguous A2P messages (candidates for optional future AICore classification)
+        val promoHint = traiCategory == TraiCategory.PROMOTIONAL.code || PROMO_KEYWORD_REGEX.containsMatchIn(trimmedBody)
+        val needsAi = isIncoming && isA2p && traiCategory == null && !promoHint
+        return ParsedSms(
+            traiCategory = traiCategory,
+            isOtp = false,
+            isBillReminder = isBillReminder,
+            isRecurring = isRecurring,
+            metadataJson = buildMetadata(cardLast4 = cardLast4, avlBalPaise = avlBalPaise, vpa = vpa),
+            needsAiClassification = needsAi
+        )
+    }
+
+    internal fun extractTraiCategory(sender: String): String? {
+        val match = TRAI_SUFFIX_REGEX.matchEntire(sender.trim()) ?: return null
+        return match.groupValues[1].uppercase(Locale.ROOT)
+    }
+
+    private fun detectOtp(body: String): Boolean {
+        return OTP_KEYWORD_REGEX.containsMatchIn(body) && OTP_DIGITS_REGEX.containsMatchIn(body)
+    }
+
+    private fun detectPaymentRail(body: String, vpa: String?): PaymentRail? {
+        val lower = body.lowercase(Locale.ROOT)
+        return when {
+            vpa != null || Regex("\\bupi\\b", RegexOption.IGNORE_CASE).containsMatchIn(body) -> PaymentRail.UPI
+            lower.contains("credit card") || Regex("\\bcc\\b").containsMatchIn(lower) -> PaymentRail.CC
+            lower.contains("debit card") || Regex("\\bdc\\b").containsMatchIn(lower) ||
+                lower.contains("atm") || lower.contains("pos ") -> PaymentRail.DC
+            lower.contains("neft") || lower.contains("imps") || lower.contains("rtgs") ||
+                lower.contains("netbanking") || lower.contains("net banking") ||
+                lower.contains("a/c") || lower.contains("acct") || lower.contains("account") -> PaymentRail.NETBANKING
+            else -> null
+        }
+    }
+
+    private fun extractBalancePaise(body: String): Long? {
+        val balMatch = BALANCE_CONTEXT_REGEX.find(body) ?: return null
+        val amtMatch = CURRENCY_AMOUNT_REGEX.find(balMatch.value) ?: return null
+        return parseRupeesToPaise(amtMatch.groupValues[1])
+    }
+
+    private fun extractPrimaryAmountPaise(body: String, txnType: TxnType?): Long? {
+        // Prefer amount directly anchored to debit/credit verbs so Avl Bal isn't picked by mistake.
+        when (txnType) {
+            TxnType.DEBIT -> DEBIT_AMOUNT_REGEX.find(body)?.groupValues?.getOrNull(1)?.let {
+                return parseRupeesToPaise(it)
+            }
+            TxnType.CREDIT -> CREDIT_AMOUNT_REGEX.find(body)?.groupValues?.getOrNull(1)?.let {
+                return parseRupeesToPaise(it)
+            }
+            null -> Unit
+        }
+
+        // Strip balance clauses before taking the first currency amount
+        val withoutBalance = BALANCE_CONTEXT_REGEX.replace(body, " ")
+        val match = CURRENCY_AMOUNT_REGEX.find(withoutBalance) ?: return null
+        return parseRupeesToPaise(match.groupValues[1])
+    }
+
+    internal fun parseRupeesToPaise(rawAmount: String): Long? {
+        val cleaned = rawAmount.replace(",", "").trim()
+        if (cleaned.isEmpty()) return null
+        return try {
+            BigDecimal(cleaned)
+                .multiply(BigDecimal(100))
+                .setScale(0, RoundingMode.HALF_UP)
+                .longValueExact()
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun extractMerchant(body: String, vpa: String?, sender: String): String? {
+        val rawPhrase = MERCHANT_PHRASE_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim()
+        if (!rawPhrase.isNullOrBlank()) {
+            val phraseCandidate = rawPhrase.replace(Regex("^(?:vpa|upi)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            // Skip generic words like "your A/c", "UPI", "a/c XX1234"
+            val lower = phraseCandidate.lowercase(Locale.ROOT)
+            if (
+                phraseCandidate.isNotEmpty() &&
+                !lower.startsWith("your ") &&
+                !lower.startsWith("a/c") &&
+                !lower.startsWith("acct") &&
+                lower != "upi" &&
+                lower != "vpa"
+            ) {
+                return normalizeMerchant(phraseCandidate)
+            }
+        }
+        if (!vpa.isNullOrBlank()) {
+            val handle = vpa.substringBefore('@')
+            return findCanonicalMerchantAlias(handle) ?: vpa
+        }
+        // Fallback to A2P sender code (e.g., AD-HDFCBK-S -> HDFCBK)
+        val parts = sender.split('-')
+        if (parts.size >= 2 && parts[1].length >= 3) {
+            return normalizeMerchant(parts[1])
+        }
+        return null
+    }
+
+    private fun findCanonicalMerchantAlias(text: String): String? {
+        val lower = text.lowercase(Locale.ROOT)
+        for ((alias, canonical) in KNOWN_MERCHANT_ALIASES) {
+            if (
+                lower == alias ||
+                lower.startsWith("$alias ") ||
+                lower.startsWith("$alias@") ||
+                lower.contains("$alias.")
+            ) {
+                return canonical
+            }
+        }
+        return null
+    }
+
+    internal fun normalizeMerchant(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[*_]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return raw
+        findCanonicalMerchantAlias(cleaned)?.let { return it }
+        return cleaned.split(' ')
+            .filter { it.isNotEmpty() }
+            .joinToString(" ") { word ->
+                if (word.all { it.isUpperCase() } && word.length <= 4) {
+                    word
+                } else {
+                    word.lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
+                }
+            }
+    }
+
+    private fun buildMetadata(
+        cardLast4: String? = null,
+        avlBalPaise: Long? = null,
+        vpa: String? = null,
+        dueDate: String? = null,
+        failed: Boolean = false
+    ): String? {
+        val fields = mutableListOf<String>()
+        if (cardLast4 != null) fields.add("\"cardLast4\":\"${escapeJson(cardLast4)}\"")
+        if (avlBalPaise != null) fields.add("\"avlBalPaise\":$avlBalPaise")
+        if (vpa != null) fields.add("\"vpa\":\"${escapeJson(vpa)}\"")
+        if (dueDate != null) fields.add("\"dueDate\":\"${escapeJson(dueDate)}\"")
+        if (failed) fields.add("\"failed\":true")
+        return if (fields.isEmpty()) null else "{${fields.joinToString(",")}}"
+    }
+
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+}
