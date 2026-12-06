@@ -30,9 +30,14 @@ fun ChatScreen(context: Context, threadId: Long, address: String, onBack: () -> 
 
     DisposableEffect(threadId) {
         ActiveChatTracker.setActiveThread(threadId)
+        NotificationHelper.cancelThreadNotification(context, threadId)
         onDispose {
             ActiveChatTracker.setActiveThread(null)
         }
+    }
+
+    LaunchedEffect(threadId) {
+        SmsRepository.markThreadAsRead(context, threadId)
     }
 
     LaunchedEffect(context) {

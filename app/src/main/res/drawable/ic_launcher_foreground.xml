@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Speech bubble centered within the 66dp adaptive safe zone (24..84) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,32 C29.6,32 26,35.6 26,40 L26,64 C26,68.4 29.6,72 34,72 L38,72 L38,80 L48,72 L74,72 C78.4,72 82,68.4 82,64 L82,40 C82,35.6 78.4,32 74,32 Z" />
+    <!-- Two message lines inside the bubble -->
+    <path
+        android:fillColor="#FF1565C0"
+        android:pathData="M37,44 L71,44 C72.1,44 73,44.9 73,46 C73,47.1 72.1,48 71,48 L37,48 C35.9,48 35,47.1 35,46 C35,44.9 35.9,44 37,44 Z" />
+    <path
+        android:fillColor="#FF1565C0"
+        android:pathData="M37,54 L59,54 C60.1,54 61,54.9 61,56 C61,57.1 60.1,58 59,58 L37,58 C35.9,58 35,57.1 35,56 C35,54.9 35.9,54 37,54 Z" />
+</vector>

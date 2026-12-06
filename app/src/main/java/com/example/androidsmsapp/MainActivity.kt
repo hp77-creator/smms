@@ -33,11 +33,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private var isDefaultSmsApp by mutableStateOf(false)
+    private var pendingChatIntent by mutableStateOf<ActiveChat?>(null)
 
     @OptIn(ExperimentalPermissionsApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NotificationHelper.ensureNotificationChannel(this)
         checkDefaultSmsApp()
+        handleDeepLinkIntent(intent)
 
         setContent {
             MaterialTheme {
@@ -46,15 +49,31 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val contactsPermissionState = rememberPermissionState(android.Manifest.permission.READ_CONTACTS)
+                    val notificationPermissionState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        rememberPermissionState(android.Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        null
+                    }
                     LaunchedEffect(Unit) {
                         if (!contactsPermissionState.status.isGranted) {
                             contactsPermissionState.launchPermissionRequest()
+                        }
+                        if (notificationPermissionState != null && !notificationPermissionState.status.isGranted) {
+                            notificationPermissionState.launchPermissionRequest()
                         }
                     }
 
                     LaunchedEffect(isDefaultSmsApp) {
                         if (isDefaultSmsApp) {
                             viewModel.startObserving()
+                        }
+                    }
+
+                    LaunchedEffect(isDefaultSmsApp, pendingChatIntent) {
+                        val target = pendingChatIntent
+                        if (isDefaultSmsApp && target != null) {
+                            viewModel.openChat(target.threadId, target.address)
+                            pendingChatIntent = null
                         }
                     }
 
@@ -99,9 +118,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         checkDefaultSmsApp()
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        if (intent == null) return
+        val threadId = intent.getLongExtra(NotificationHelper.EXTRA_THREAD_ID, -1L)
+        val address = intent.getStringExtra(NotificationHelper.EXTRA_ADDRESS)
+        if (threadId != -1L && !address.isNullOrBlank()) {
+            pendingChatIntent = ActiveChat(threadId, address)
+            intent.removeExtra(NotificationHelper.EXTRA_THREAD_ID)
+            intent.removeExtra(NotificationHelper.EXTRA_ADDRESS)
+        }
     }
 
     private fun checkDefaultSmsApp() {

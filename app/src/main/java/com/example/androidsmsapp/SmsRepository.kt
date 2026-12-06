@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.ContactsContract
@@ -279,7 +280,12 @@ object SmsRepository {
     }
 
     suspend fun sendSms(context: Context, address: String, body: String) = withContext(Dispatchers.IO) {
-        val smsManager = context.getSystemService(SmsManager::class.java)
+        val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            SmsManager.getDefault()
+        }
         smsManager?.sendTextMessage(address, null, body, null, null)
 
         val values = ContentValues().apply {
@@ -290,6 +296,64 @@ object SmsRepository {
             put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
         }
         context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
+    }
+
+    suspend fun insertIncomingSms(
+        context: Context,
+        address: String,
+        body: String,
+        timestamp: Long,
+        read: Int
+    ): Long = withContext(Dispatchers.IO) {
+        val values = ContentValues().apply {
+            put(Telephony.Sms.ADDRESS, address)
+            put(Telephony.Sms.BODY, body)
+            put(Telephony.Sms.DATE, timestamp)
+            put(Telephony.Sms.READ, read)
+            put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+        }
+        context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+        Telephony.Threads.getOrCreateThreadId(context, address)
+    }
+
+    suspend fun markThreadAsRead(context: Context, threadId: Long): Int = withContext(Dispatchers.IO) {
+        val values = ContentValues().apply {
+            put(Telephony.Sms.READ, 1)
+        }
+        context.contentResolver.update(
+            Telephony.Sms.Inbox.CONTENT_URI,
+            values,
+            "${Telephony.Sms.THREAD_ID} = ? AND ${Telephony.Sms.READ} = 0",
+            arrayOf(threadId.toString())
+        )
+    }
+
+    suspend fun getUnreadInboxMessages(
+        context: Context,
+        threadId: Long,
+        limit: Int = 5
+    ): List<ChatMessage> = withContext(Dispatchers.IO) {
+        val list = mutableListOf<ChatMessage>()
+        val cursor = context.contentResolver.query(
+            Telephony.Sms.Inbox.CONTENT_URI,
+            arrayOf(Telephony.Sms._ID, Telephony.Sms.BODY, Telephony.Sms.DATE),
+            "${Telephony.Sms.THREAD_ID} = ? AND ${Telephony.Sms.READ} = 0",
+            arrayOf(threadId.toString()),
+            "${Telephony.Sms.DATE} ASC, ${Telephony.Sms._ID} ASC"
+        )
+
+        cursor?.use {
+            val idIdx = it.getColumnIndexOrThrow(Telephony.Sms._ID)
+            val bodyIdx = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
+            val dateIdx = it.getColumnIndexOrThrow(Telephony.Sms.DATE)
+            while (it.moveToNext()) {
+                val id = it.getLong(idIdx)
+                val body = it.getString(bodyIdx) ?: ""
+                val date = it.getLong(dateIdx)
+                list.add(ChatMessage(id, body, isMe = false, timestamp = date, formattedTime = formatTimestamp(date)))
+            }
+        }
+        if (list.size > limit) list.takeLast(limit) else list
     }
 
     suspend fun getOrCreateThreadId(context: Context, address: String): Long = withContext(Dispatchers.IO) {

@@ -171,21 +171,29 @@ class FakeSmsProvider : ContentProvider() {
 
         // Standard sms table query
         var filtered = messages.toList()
-        if (!selection.isNullOrBlank() && selectionArgs != null && selectionArgs.isNotEmpty()) {
-            when {
-                selection.contains(Telephony.Sms.THREAD_ID) -> {
-                    val targetThread = selectionArgs[0].toLongOrNull()
-                    filtered = filtered.filter { it.threadId == targetThread }
-                }
-                selection.contains(Telephony.Sms._ID) -> {
-                    val targetId = selectionArgs[0].toLongOrNull()
-                    filtered = filtered.filter { it.id == targetId }
-                }
+        if (!selection.isNullOrBlank()) {
+            if (selection.contains(Telephony.Sms.THREAD_ID) && selectionArgs != null && selectionArgs.isNotEmpty()) {
+                val targetThread = selectionArgs[0].toLongOrNull()
+                filtered = filtered.filter { it.threadId == targetThread }
+            } else if (selection.contains(Telephony.Sms._ID) && selectionArgs != null && selectionArgs.isNotEmpty()) {
+                val targetId = selectionArgs[0].toLongOrNull()
+                filtered = filtered.filter { it.id == targetId }
+            }
+            if (selection.contains("${Telephony.Sms.READ} = 0")) {
+                filtered = filtered.filter { it.read == 0 }
             }
         }
+        if (uri.path?.contains("inbox") == true) {
+            filtered = filtered.filter { it.type == Telephony.Sms.MESSAGE_TYPE_INBOX }
+        } else if (uri.path?.contains("sent") == true) {
+            filtered = filtered.filter { it.type == Telephony.Sms.MESSAGE_TYPE_SENT }
+        }
 
-        // Sort descending by date then id (matches DEFAULT_SORT_ORDER and explicit DESC)
-        filtered = filtered.sortedWith(compareByDescending<StoredSms> { it.date }.thenByDescending { it.id })
+        filtered = if (sortOrder?.contains("ASC", ignoreCase = true) == true) {
+            filtered.sortedWith(compareBy<StoredSms> { it.date }.thenBy { it.id })
+        } else {
+            filtered.sortedWith(compareByDescending<StoredSms> { it.date }.thenByDescending { it.id })
+        }
 
         val cols = projection ?: arrayOf(
             Telephony.Sms._ID,

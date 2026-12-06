@@ -43,8 +43,10 @@ class AppBehaviourTest {
         shadowOf(app).grantPermissions(
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.READ_SMS,
-            Manifest.permission.SEND_SMS
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.POST_NOTIFICATIONS
         )
+        ActiveChatTracker.setActiveThread(null)
     }
 
     private fun waitUntilWithMainLooper(

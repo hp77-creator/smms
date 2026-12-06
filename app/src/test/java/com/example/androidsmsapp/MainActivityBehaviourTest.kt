@@ -2,7 +2,9 @@ package com.example.androidsmsapp
 
 import android.Manifest
 import android.app.Application
+import android.app.NotificationManager
 import android.app.role.RoleManager
+import android.content.Intent
 import android.provider.ContactsContract
 import android.provider.Telephony
 import androidx.compose.ui.test.assertIsDisplayed
@@ -43,8 +45,10 @@ class MainActivityBehaviourTest {
         shadowOf(app).grantPermissions(
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.READ_SMS,
-            Manifest.permission.SEND_SMS
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.POST_NOTIFICATIONS
         )
+        ActiveChatTracker.setActiveThread(null)
     }
 
     @Test
@@ -80,6 +84,44 @@ class MainActivityBehaviourTest {
             // Navigate back to ConversationListScreen
             composeRule.onNodeWithText("Back").performClick()
             composeRule.onNodeWithText("Messages").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun deepLinksDirectlyToChatMarksReadAndCancelsNotification() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        contactsProvider.addContact("1", "Alice", "+15551112222")
+        val seeded = smsProvider.seedMessage(
+            "+15551112222",
+            "Unread from notification",
+            date = 4000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            read = 0,
+            threadId = 42L
+        )
+        NotificationHelper.showIncomingSmsNotification(
+            context = app,
+            threadId = seeded.threadId,
+            address = "+15551112222",
+            senderName = "Alice",
+            messageBody = "Unread from notification",
+            timestamp = 4000L
+        )
+        val notificationManager = app.getSystemService(NotificationManager::class.java)
+        assert(shadowOf(notificationManager).allNotifications.isNotEmpty())
+
+        val launchIntent = Intent(app, MainActivity::class.java).apply {
+            putExtra(NotificationHelper.EXTRA_THREAD_ID, seeded.threadId)
+            putExtra(NotificationHelper.EXTRA_ADDRESS, "+15551112222")
+        }
+
+        ActivityScenario.launch<MainActivity>(launchIntent).use {
+            composeRule.waitUntil(timeoutMillis = 3000) {
+                smsProvider.allMessages().first().read == 1
+            }
+            composeRule.onNodeWithText("Alice: Unread from notification").assertIsDisplayed()
+            assert(shadowOf(notificationManager).allNotifications.isEmpty())
         }
     }
 }
