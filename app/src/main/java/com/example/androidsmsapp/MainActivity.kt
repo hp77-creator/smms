@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
                         val conversations by viewModel.conversations.collectAsState()
                         val scrollPosition by viewModel.scrollPosition.collectAsState()
                         val searchQuery by viewModel.searchQuery.collectAsState()
+                        val isSearchActive by viewModel.isSearchActive.collectAsState()
                         val selectedFilter by viewModel.selectedFilter.collectAsState()
                         val searchHits by viewModel.searchHits.collectAsState()
                         val filteredThreadIds by viewModel.filteredThreadIds.collectAsState()
@@ -203,12 +204,14 @@ class MainActivity : ComponentActivity() {
                                         headerTitle = null,
                                         searchQuery = searchQuery,
                                         onSearchQueryChange = { viewModel.setSearchQuery(it) },
+                                        isSearchActive = isSearchActive,
+                                        onSearchActiveChange = { viewModel.setSearchActive(it) },
                                         selectedFilter = selectedFilter,
                                         onFilterSelected = { viewModel.selectFilter(it) },
                                         searchHits = searchHits,
                                         filteredThreadIds = filteredThreadIds,
                                         syncState = syncState,
-                                        bottomBar = bottomNavBar,
+                                        bottomBar = if (isSearchActive) ({}) else bottomNavBar,
                                         onSaveScrollPosition = { index, offset, anchorThreadId ->
                                             viewModel.saveScrollPosition(index, offset, anchorThreadId)
                                         },

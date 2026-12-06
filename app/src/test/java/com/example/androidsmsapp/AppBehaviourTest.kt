@@ -355,7 +355,11 @@ class AppBehaviourTest {
         composeRule.onNodeWithText("Search messages").performTextInput("tomorrow")
 
         composeRule.onNodeWithText("Bob").assertIsDisplayed()
-        composeRule.onNodeWithText("Alice").assertIsNotDisplayed()
+        assertTrue(
+            composeRule.onAllNodesWithText("Alice")
+                .fetchSemanticsNodes()
+                .none { it.layoutInfo.isPlaced }
+        )
 
         composeRule.onNodeWithContentDescription("Close search").performClick()
         composeRule.onNodeWithText("Alice").assertIsDisplayed()

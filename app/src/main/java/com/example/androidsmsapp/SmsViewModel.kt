@@ -86,6 +86,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    private val _isSearchActive = MutableStateFlow(false)
+    val isSearchActive: StateFlow<Boolean> = _isSearchActive.asStateFlow()
+
     private val _selectedFilter = MutableStateFlow(MessageCategoryFilter.ALL)
     val selectedFilter: StateFlow<MessageCategoryFilter> = _selectedFilter.asStateFlow()
 
@@ -168,7 +171,25 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSearchActive(active: Boolean) {
+        if (active) {
+            _isSearchActive.value = true
+        } else {
+            exitSearch()
+        }
+    }
+
+    fun exitSearch() {
+        searchJob?.cancel()
+        _isSearchActive.value = false
+        _searchQuery.value = ""
+        _searchHits.value = emptyList()
+    }
+
     fun setSearchQuery(query: String) {
+        if (query.isNotEmpty() && !_isSearchActive.value) {
+            _isSearchActive.value = true
+        }
         _searchQuery.value = query
         searchJob?.cancel()
         if (query.isBlank()) {
