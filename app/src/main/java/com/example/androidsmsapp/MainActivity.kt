@@ -1,7 +1,6 @@
 package com.example.androidsmsapp
 
 import android.app.role.RoleManager
-import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -9,11 +8,10 @@ import android.provider.Telephony
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -23,12 +21,14 @@ import com.google.accompanist.permissions.rememberPermissionState
 
 class MainActivity : ComponentActivity() {
 
+    private val viewModel: SmsViewModel by viewModels()
+
     private val roleRequestLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            // Role granted
             isDefaultSmsApp = true
+            viewModel.startObserving()
         }
     }
 
@@ -52,19 +52,44 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    LaunchedEffect(isDefaultSmsApp) {
+                        if (isDefaultSmsApp) {
+                            viewModel.startObserving()
+                        }
+                    }
+
                     if (isDefaultSmsApp) {
-                        var currentChatAddress by rememberSaveable { mutableStateOf<String?>(null) }
-                        var currentThreadId by rememberSaveable { mutableStateOf<Long?>(null) }
-                        if (currentChatAddress == null || currentThreadId == null) {
-                            ConversationListScreen(context = this@MainActivity, onChatSelected = { threadId, address -> 
-                                currentThreadId = threadId
-                                currentChatAddress = address 
-                            })
+                        val activeChat by viewModel.activeChat.collectAsState()
+                        if (activeChat == null) {
+                            val conversations by viewModel.conversations.collectAsState()
+                            ConversationListScreen(
+                                conversations = conversations,
+                                onChatSelected = { threadId, address ->
+                                    viewModel.openChat(threadId, address)
+                                },
+                                onCreateChatWithNumber = { number ->
+                                    viewModel.openChatWithNumber(number)
+                                },
+                                onCreateChatFromContactUri = { uri ->
+                                    viewModel.openChatFromContactUri(uri)
+                                },
+                                onDeleteConversation = { threadId ->
+                                    viewModel.deleteConversation(threadId)
+                                }
+                            )
                         } else {
-                            ChatScreen(context = this@MainActivity, threadId = currentThreadId!!, address = currentChatAddress!!, onBack = { 
-                                currentChatAddress = null 
-                                currentThreadId = null
-                            })
+                            val messages by viewModel.messages.collectAsState()
+                            val contactName by viewModel.currentContactName.collectAsState()
+                            val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
+                            ChatScreen(
+                                contactName = contactName,
+                                messages = messages,
+                                hasMoreMessages = hasMoreMessages,
+                                onLoadMore = { viewModel.loadMoreMessages() },
+                                onSendMessage = { text -> viewModel.sendMessage(text) },
+                                onDeleteMessage = { msgId -> viewModel.deleteMessage(msgId) },
+                                onBack = { viewModel.closeChat() }
+                            )
                         }
                     } else {
                         DefaultAppPrompt()

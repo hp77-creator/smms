@@ -1,19 +1,93 @@
 package com.example.androidsmsapp
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.ContactsContract
+import android.telephony.PhoneNumberUtils
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val contactCache = ConcurrentHashMap<String, String>()
+private val contactsPreloaded = AtomicBoolean(false)
+
+/**
+ * Normalizes a phone number into a canonical lookup/cache key so formatting
+ * differences like "+1 (555) 123-4567" and "+15551234567" share one entry.
+ */
+internal fun normalizePhoneKey(phoneNumber: String): String {
+    val normalized = PhoneNumberUtils.normalizeNumber(phoneNumber)
+    return normalized.ifBlank { phoneNumber }
+}
+
+/**
+ * Clears the in-memory contact name cache so subsequent lookups reflect
+ * newly added, edited, or deleted contacts.
+ */
+fun invalidateContactCache() {
+    contactCache.clear()
+    contactsPreloaded.set(false)
+}
+
+/**
+ * Preloads all contacts with phone numbers in a single ContactsContract query,
+ * avoiding N+1 PhoneLookup IPC calls when rendering the conversation list.
+ */
+fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map<String, String> {
+    if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+        return phoneNumbers.associateWith { it }
+    }
+
+    if (contactsPreloaded.compareAndSet(false, true)) {
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+        )
+        try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                if (numIdx != -1 && nameIdx != -1) {
+                    while (cursor.moveToNext()) {
+                        val number = cursor.getString(numIdx) ?: continue
+                        val name = cursor.getString(nameIdx) ?: continue
+                        contactCache.putIfAbsent(normalizePhoneKey(number), name)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            contactsPreloaded.set(false)
+            e.printStackTrace()
+        }
+    }
+
+    val result = HashMap<String, String>(phoneNumbers.size)
+    for (number in phoneNumbers) {
+        val key = normalizePhoneKey(number)
+        result[number] = contactCache[key] ?: getContactName(context, number)
+    }
+    return result
+}
 
 fun getContactName(context: Context, phoneNumber: String): String {
-    // Check if we actually have permission before querying to prevent crashes
-    if (context.checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+    if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
         return phoneNumber
     }
+
+    val cacheKey = normalizePhoneKey(phoneNumber)
+    contactCache[cacheKey]?.let { return it }
 
     val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(phoneNumber))
     val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)
     var contactName = phoneNumber
-    
+
     try {
         context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -26,7 +100,8 @@ fun getContactName(context: Context, phoneNumber: String): String {
     } catch (e: Exception) {
         e.printStackTrace()
     }
-    
+
+    contactCache[cacheKey] = contactName
     return contactName
 }
 
