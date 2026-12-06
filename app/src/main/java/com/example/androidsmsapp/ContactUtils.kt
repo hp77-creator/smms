@@ -4,13 +4,16 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.ContactsContract
 import android.telephony.PhoneNumberUtils
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val contactCache = ConcurrentHashMap<String, String>()
+private val knownContactNames = ConcurrentHashMap<String, String>()
 private val suffixIndex = ConcurrentHashMap<String, CopyOnWriteArrayList<Pair<String, String>>>()
 private val contactsPreloaded = AtomicBoolean(false)
 
@@ -39,8 +42,28 @@ private fun suffixKey(phoneNumber: String): String? {
  */
 fun invalidateContactCache() {
     contactCache.clear()
+    knownContactNames.clear()
     suffixIndex.clear()
     contactsPreloaded.set(false)
+}
+
+internal fun areEquivalentPhoneNumbers(first: String, second: String): Boolean {
+    if (first == second) return true
+    if (first.any { it.isLetter() } || second.any { it.isLetter() }) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val country = Locale.getDefault().country.ifBlank { "IN" }
+        if (PhoneNumberUtils.areSamePhoneNumber(first, second, country)) return true
+    }
+    val d1 = first.filter { it.isDigit() }
+    val d2 = second.filter { it.isDigit() }
+    if (d1.isEmpty() || d2.isEmpty()) return false
+    if (d1 == d2) return true
+    if (d1.length >= 7 && d2.length >= 7) {
+        val s1 = if (d1.length > 10) d1.takeLast(10) else d1
+        val s2 = if (d2.length > 10) d2.takeLast(10) else d2
+        return s1 == s2
+    }
+    return false
 }
 
 /**
@@ -50,10 +73,12 @@ fun getCachedContactName(phoneNumber: String): String? {
     val key = normalizePhoneKey(phoneNumber)
     contactCache[key]?.let { return it }
 
+    // Avoid suffix collisions for alphanumeric A2P headers like AX-1234567
+    if (phoneNumber.any { it.isLetter() }) return null
     val suffix = suffixKey(key) ?: return null
     val candidates = suffixIndex[suffix] ?: return null
     for ((storedNumber, name) in candidates) {
-        if (PhoneNumberUtils.compare(storedNumber, phoneNumber)) {
+        if (areEquivalentPhoneNumbers(storedNumber, phoneNumber)) {
             contactCache.putIfAbsent(key, name)
             return name
         }
@@ -91,9 +116,13 @@ fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map
                         val name = cursor.getString(nameIdx) ?: continue
                         val key = normalizePhoneKey(number)
                         contactCache.putIfAbsent(key, name)
-                        suffixKey(key)?.let { suffix ->
-                            suffixIndex.getOrPut(suffix) { CopyOnWriteArrayList() }
-                                .add(number to name)
+                        knownContactNames[number] = name
+                        knownContactNames[key] = name
+                        if (!number.any { it.isLetter() }) {
+                            suffixKey(key)?.let { suffix ->
+                                suffixIndex.getOrPut(suffix) { CopyOnWriteArrayList() }
+                                    .add(number to name)
+                            }
                         }
                     }
                 }
@@ -121,6 +150,23 @@ fun preloadContactNames(context: Context, phoneNumbers: Collection<String>): Map
         }
     }
     return result
+}
+
+fun findNumbersMatchingContactName(context: Context, query: String): Set<String> {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return emptySet()
+    if (!contactsPreloaded.get()) {
+        preloadContactNames(context, emptyList())
+    }
+    val matches = HashSet<String>()
+    for ((numberKey, displayName) in knownContactNames) {
+        if (displayName.contains(trimmed, ignoreCase = true)) {
+            matches.add(numberKey)
+            val norm = normalizePhoneKey(numberKey)
+            if (norm.isNotBlank()) matches.add(norm)
+        }
+    }
+    return matches
 }
 
 fun getContactName(context: Context, phoneNumber: String): String {

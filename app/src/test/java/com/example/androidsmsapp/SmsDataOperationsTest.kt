@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Intent
 import android.provider.ContactsContract
 import android.provider.Telephony
+import android.telephony.SmsManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.toList
@@ -277,5 +278,36 @@ class SmsDataOperationsTest {
             add(septets.size.toByte()) // UDL (in septets)
             addAll(userData)
         }.toByteArray()
+    }
+
+    @Test
+    fun sendSms_usesMultipartForLongMessagesAndSupportsMultipleRecipients() = runTest {
+        val longBody = "A".repeat(200)
+        val ok = SmsRepository.sendSms(app, "+15551112222,+15553334444", longBody)
+        assertTrue(ok)
+
+        val smsManager = app.getSystemService(SmsManager::class.java)
+        val multiParams = shadowOf(smsManager).lastSentMultipartTextMessageParams
+        assertEquals("+15553334444", multiParams.destinationAddress)
+        assertEquals(listOf("+15551112222", "+15553334444"), smsProvider.allMessages().map { it.address })
+    }
+
+    @Test
+    fun contactSuffixMatching_skipsA2pAlphanumericSendersAndComparesEquivalentPhones() {
+        contactsProvider.addContact("1", "Alice", "+91 98765 43210")
+        contactsProvider.addContact("2", "Bank Code", "AX-1234567")
+        invalidateContactCache()
+
+        assertTrue(areEquivalentPhoneNumbers("+91 98765-43210", "09876543210"))
+        assertFalse(areEquivalentPhoneNumbers("AX-1234567", "+19991234567"))
+
+        val aliceMatches = findNumbersMatchingContactName(app, "Alice")
+        assertTrue(aliceMatches.any { areEquivalentPhoneNumbers(it, "+919876543210") })
+
+        val unknownResult = kotlinx.coroutines.runBlocking {
+            SmsRepository.insertIncomingSms(app, "   ", "Hello", 1000L, read = 0)
+        }
+        assertEquals("   ", smsProvider.allMessages().single().address)
+        assertTrue(unknownResult.threadId >= -1L)
     }
 }

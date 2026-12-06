@@ -2,9 +2,13 @@ package com.example.androidsmsapp
 
 import android.app.role.RoleManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.provider.Telephony
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
+import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import com.google.accompanist.permissions.rememberPermissionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -68,28 +73,36 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    val contactsPermissionState = rememberPermissionState(android.Manifest.permission.READ_CONTACTS)
-                    val notificationPermissionState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        rememberPermissionState(android.Manifest.permission.POST_NOTIFICATIONS)
-                    } else {
-                        null
+                    val phoneStatePermissionState = rememberPermissionState(android.Manifest.permission.READ_PHONE_STATE)
+                    val permissionsToRequest = remember {
+                        buildList {
+                            add(android.Manifest.permission.READ_CONTACTS)
+                            add(android.Manifest.permission.READ_PHONE_STATE)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(android.Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
                     }
+                    val runtimePermissionsState = rememberMultiplePermissionsState(permissions = permissionsToRequest)
                     LaunchedEffect(isDefaultSmsApp) {
                         if (isDefaultSmsApp) {
                             viewModel.startObserving()
-                            if (!contactsPermissionState.status.isGranted) {
-                                contactsPermissionState.launchPermissionRequest()
+                            if (!runtimePermissionsState.allPermissionsGranted) {
+                                runtimePermissionsState.launchMultiplePermissionRequest()
                             }
-                            if (notificationPermissionState != null && !notificationPermissionState.status.isGranted) {
-                                notificationPermissionState.launchPermissionRequest()
-                            }
+                        }
+                    }
+
+                    LaunchedEffect(isDefaultSmsApp, phoneStatePermissionState.status.isGranted) {
+                        if (isDefaultSmsApp && phoneStatePermissionState.status.isGranted) {
+                            viewModel.refreshAvailableSims()
                         }
                     }
 
                     val pendingLaunchTarget by viewModel.pendingLaunchTarget.collectAsState()
                     LaunchedEffect(isDefaultSmsApp, pendingLaunchTarget) {
                         if (isDefaultSmsApp && pendingLaunchTarget != null) {
-                            viewModel.consumePendingLaunchTarget()
+                            viewModel.consumePendingLaunchTarget(fromExternalLaunch = true)
                         }
                     }
 
@@ -111,10 +124,23 @@ class MainActivity : ComponentActivity() {
                         val contactName by viewModel.currentContactName.collectAsState()
                         val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
                         val pendingDraftText by viewModel.pendingDraftText.collectAsState()
+                        val currentDraft by viewModel.currentDraft.collectAsState()
+                        val pendingComposeBody by viewModel.pendingComposeBody.collectAsState()
                         val availableSims by viewModel.availableSims.collectAsState()
                         val selectedSubscriptionId by viewModel.selectedSubscriptionId.collectAsState()
                         val isCurrentSenderMuted by viewModel.isCurrentSenderMuted.collectAsState()
                         val uiScope = rememberCoroutineScope()
+                        val snackbarHostState = remember { SnackbarHostState() }
+                        val hasReadSmsPermission = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            android.Manifest.permission.READ_SMS
+                        ) == PackageManager.PERMISSION_GRANTED
+
+                        LaunchedEffect(viewModel) {
+                            viewModel.uiMessages.collect { message ->
+                                snackbarHostState.showSnackbar(message)
+                            }
+                        }
 
                         val bottomNavBar: @Composable () -> Unit = {
                             NavigationBar {
@@ -168,6 +194,9 @@ class MainActivity : ComponentActivity() {
                                         hasMoreMessages = hasMoreMessages,
                                         initialDraft = pendingDraftText,
                                         onDraftConsumed = { viewModel.clearPendingDraft() },
+                                        draftText = currentDraft,
+                                        onDraftChange = { viewModel.updateCurrentDraft(it) },
+                                        snackbarHostState = snackbarHostState,
                                         availableSims = availableSims,
                                         selectedSubscriptionId = selectedSubscriptionId,
                                         onSimSelected = { viewModel.selectSubscriptionId(it) },
@@ -193,6 +222,7 @@ class MainActivity : ComponentActivity() {
                                         syncState = syncState,
                                         timeframe = insightsTimeframe,
                                         insightsState = insightsState,
+                                        snackbarHostState = snackbarHostState,
                                         bottomBar = bottomNavBar,
                                         onTimeframeSelected = { viewModel.selectTimeframe(it) },
                                         onRescan = { viewModel.rescanIndex() },
@@ -237,6 +267,44 @@ class MainActivity : ComponentActivity() {
                                         searchHits = searchHits,
                                         filteredThreadIds = filteredThreadIds,
                                         syncState = syncState,
+                                        pendingComposeBody = pendingComposeBody,
+                                        onDismissPendingComposeBody = { viewModel.clearPendingComposeBody() },
+                                        snackbarHostState = snackbarHostState,
+                                        permissionBanner = if (!hasReadSmsPermission) {
+                                            {
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.errorContainer,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = "SMS permission was revoked. Grant SMS access in Settings.",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        TextButton(
+                                                            onClick = {
+                                                                val settingsIntent = Intent(
+                                                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                                    Uri.fromParts("package", packageName, null)
+                                                                )
+                                                                runCatching { startActivity(settingsIntent) }
+                                                            }
+                                                        ) {
+                                                            Text("Settings")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         bottomBar = if (isSearchActive) ({}) else bottomNavBar,
                                         onSaveScrollPosition = { index, offset, anchorThreadId ->
                                             viewModel.saveScrollPosition(index, offset, anchorThreadId)

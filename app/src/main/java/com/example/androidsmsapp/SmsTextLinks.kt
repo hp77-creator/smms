@@ -30,12 +30,17 @@ object SmsTextLinks {
     )
 
     private val BARE_URL_REGEX = Regex(
-        "(?<![A-Za-z0-9@._])(?:www\\.[A-Za-z0-9\\-]+(?:\\.[A-Za-z0-9\\-]+)+|[A-Za-z0-9\\-]{2,}\\.(?:com|in|co\\.in|org|net|io|ly|me|app|dev|edu|gov\\.in|nic\\.in|be|co|ai|bank|info|biz)(?:/[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]*)?)",
+        "(?<![A-Za-z0-9@._])(?:www\\.[A-Za-z0-9\\-]+(?:\\.[A-Za-z0-9\\-]+)+|[A-Za-z0-9\\-]{2,}\\.(?:com|in|co\\.in|co\\.uk|org|org\\.in|net|io|ly|me|app|dev|edu|gov|gov\\.in|nic\\.in|ac\\.in|bank\\.in|be|co|ai|bank|info|biz|xyz|shop|live|online)(?:/[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]*)?)",
         RegexOption.IGNORE_CASE
     )
 
     private val PHONE_CANDIDATE_REGEX = Regex(
         "(?:(?<=^)|(?<=[\\s(:]))(\\+?\\d[\\d\\s\\-().]{5,16}\\d)(?=$|[\\s.,;:!?)])"
+    )
+
+    private val NON_PHONE_PREFIX_REGEX = Regex(
+        "(?:ref(?:erence)?(?:\\s+no\\.?)?|utr|rrn|txn(?:\\s+id)?|order(?:\\s+id)?|a/c(?:\\s+no\\.?)?|acct|account|card|folio|policy|ticket|awb|id|no\\.?|#)\\s*[:\\-]?\\s*$",
+        RegexOption.IGNORE_CASE
     )
 
     private val DATE_LIKE_REGEX = Regex(
@@ -121,6 +126,7 @@ object SmsTextLinks {
             if (raw.contains('.')) continue
             val prefix = text.substring(0, start)
             if (CURRENCY_PREFIX_REGEX.containsMatchIn(prefix)) continue
+            if (NON_PHONE_PREFIX_REGEX.containsMatchIn(prefix)) continue
 
             val dialNumber = buildString {
                 raw.forEachIndexed { idx, ch ->
@@ -128,7 +134,9 @@ object SmsTextLinks {
                 }
             }
             val digitCount = dialNumber.count { it.isDigit() }
-            if (digitCount in 7..15) {
+            val hasPhoneFormatting = raw.startsWith("+") || raw.contains(' ') || raw.contains('-')
+            val looksTollFreeOrLocal = raw.startsWith("1800") || raw.startsWith("1860") || raw.startsWith("0")
+            if (digitCount in 7..15 && (digitCount <= 10 || hasPhoneFormatting || looksTollFreeOrLocal)) {
                 entities.add(
                     ParsedLinkEntity(
                         type = LinkEntityType.PHONE,

@@ -48,4 +48,16 @@ class SmsTextLinksTest {
         assertFalse(SmsTextLinks.isDialableAddress("JX-YESBNK-S"))
         assertFalse(SmsTextLinks.isDialableAddress("Unknown"))
     }
+
+    @Test
+    fun extractEntities_rejectsUtrRefOrderIdsAndDetectsIndianBankAndGovDomains() {
+        val body = "Paid Rs. 500. UTR 123456789012, Ref No: 9988776655, Order #1122334455. Visit portal.bank.in or india.gov"
+        val entities = SmsTextLinks.extractEntities(body)
+
+        val phoneEntities = entities.filter { it.type == LinkEntityType.PHONE }
+        assertTrue("Expected no phone links for UTR/Ref/Order IDs, got $phoneEntities", phoneEntities.isEmpty())
+
+        val urlHosts = entities.filter { it.type == LinkEntityType.URL }.map { it.host }
+        assertEquals(listOf("portal.bank.in", "india.gov"), urlHosts)
+    }
 }

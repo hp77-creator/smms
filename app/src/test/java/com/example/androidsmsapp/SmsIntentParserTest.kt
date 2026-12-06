@@ -31,7 +31,15 @@ class SmsIntentParserTest {
 
         val target = parseSmsLaunchIntent(intent)
 
-        assertEquals(SmsLaunchTarget(threadId = null, address = "+15551234567", initialBody = null), target)
+        assertEquals(
+            SmsLaunchTarget(
+                threadId = null,
+                address = "+15551234567",
+                initialBody = null,
+                recipients = listOf("+15551234567")
+            ),
+            target
+        )
     }
 
     @Test
@@ -41,7 +49,12 @@ class SmsIntentParserTest {
         val target = parseSmsLaunchIntent(intent)
 
         assertEquals(
-            SmsLaunchTarget(threadId = null, address = "+15559876543", initialBody = "See you at 5"),
+            SmsLaunchTarget(
+                threadId = null,
+                address = "+15559876543",
+                initialBody = "See you at 5",
+                recipients = listOf("+15559876543")
+            ),
             target
         )
     }
@@ -56,7 +69,12 @@ class SmsIntentParserTest {
         val target = parseSmsLaunchIntent(intent)
 
         assertEquals(
-            SmsLaunchTarget(threadId = null, address = "+15552223333", initialBody = "Shared text"),
+            SmsLaunchTarget(
+                threadId = null,
+                address = "+15552223333",
+                initialBody = "Shared text",
+                recipients = listOf("+15552223333")
+            ),
             target
         )
     }
@@ -71,7 +89,12 @@ class SmsIntentParserTest {
         val target = parseSmsLaunchIntent(intent)
 
         assertEquals(
-            SmsLaunchTarget(threadId = null, address = "5558889999", initialBody = "Hello!"),
+            SmsLaunchTarget(
+                threadId = null,
+                address = "5558889999",
+                initialBody = "Hello!",
+                recipients = listOf("5558889999")
+            ),
             target
         )
     }
@@ -82,5 +105,36 @@ class SmsIntentParserTest {
 
         assertNull(parseSmsLaunchIntent(intent))
         assertNull(parseSmsLaunchIntent(null))
+    }
+
+    @Test
+    fun parseSmsLaunchIntent_supportsBodyOnlyUriPlusSignSpacesAndMultiRecipients() {
+        val bodyOnly = Intent(Intent.ACTION_SENDTO, Uri.parse("sms:?body=Hello%20world"))
+        assertEquals(
+            SmsLaunchTarget(threadId = null, address = null, initialBody = "Hello world", recipients = emptyList()),
+            parseSmsLaunchIntent(bodyOnly)
+        )
+
+        val plusEncoded = Intent(Intent.ACTION_VIEW, Uri.parse("sms:+15551112222?body=See+you+soon"))
+        assertEquals(
+            SmsLaunchTarget(
+                threadId = null,
+                address = "+15551112222",
+                initialBody = "See you soon",
+                recipients = listOf("+15551112222")
+            ),
+            parseSmsLaunchIntent(plusEncoded)
+        )
+
+        val multiRecipient = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:+15551112222,+15553334444?body=Hi"))
+        assertEquals(
+            SmsLaunchTarget(
+                threadId = null,
+                address = "+15551112222",
+                initialBody = "Hi",
+                recipients = listOf("+15551112222", "+15553334444")
+            ),
+            parseSmsLaunchIntent(multiRecipient)
+        )
     }
 }

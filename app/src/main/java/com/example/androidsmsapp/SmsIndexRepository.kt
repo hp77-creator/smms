@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.provider.Telephony
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -15,6 +17,7 @@ import java.util.Locale
 
 enum class MessageCategoryFilter(val label: String) {
     ALL("All"),
+    UNREAD("Unread"),
     TRANSACTIONS("Transactions"),
     OTPS("OTPs"),
     PROMOS("Promos")
@@ -68,7 +71,8 @@ data class SpendOverview(
 
 data class HygieneCleanupSummary(
     val expiredOtpCount: Int = 0,
-    val mutedPromoCount: Int = 0
+    val mutedPromoCount: Int = 0,
+    val expiredOtpPreviews: List<String> = emptyList()
 )
 
 data class SpammerSummary(
@@ -103,8 +107,11 @@ object SmsIndexRepository {
     private const val SYNC_BATCH_SIZE = 500
     private const val KEY_INITIAL_SYNC_DONE = "initial_sync_done"
     private const val KEY_PARSER_VERSION = "parser_version"
-    private const val CURRENT_PARSER_VERSION = "2"
+    private const val CURRENT_PARSER_VERSION = "3"
+    const val SNIPPET_HIGHLIGHT_START = "\u0001"
+    const val SNIPPET_HIGHLIGHT_END = "\u0002"
     private val FTS_TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{Nd}_]+")
+    private val syncMutex = Mutex()
 
     suspend fun isInitialSyncDone(context: Context): Boolean = withContext(Dispatchers.IO) {
         val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
@@ -132,8 +139,9 @@ object SmsIndexRepository {
     suspend fun syncFromSystemSms(
         context: Context,
         onProgress: (SyncProgress) -> Unit = {}
-    ): SyncProgress = withContext(Dispatchers.IO) {
-        val db = SmsIndexDatabase.getInstance(context).writableDatabase
+    ): SyncProgress = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val db = SmsIndexDatabase.getInstance(context).writableDatabase
         val cursor = context.contentResolver.query(
             Telephony.Sms.CONTENT_URI,
             arrayOf(
@@ -240,6 +248,7 @@ object SmsIndexRepository {
         db.insertWithOnConflict("sync_state", null, versionValues, SQLiteDatabase.CONFLICT_REPLACE)
 
         SyncProgress(scanned, total)
+        }
     }
 
     private fun reconcileDeletedIds(db: SQLiteDatabase, liveIds: Set<Long>) {
@@ -313,7 +322,7 @@ object SmsIndexRepository {
     }
 
     /**
-     * Full-text search across sender & body using FTS4 MATCH + snippet(),
+     * Full-text search across sender, resolved contact names, & body using FTS4 MATCH + snippet(),
      * optionally scoped by category filter chip.
      */
     suspend fun searchMessages(
@@ -328,19 +337,20 @@ object SmsIndexRepository {
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
 
         val filterClause = when (filter) {
-            MessageCategoryFilter.ALL -> ""
+            MessageCategoryFilter.ALL, MessageCategoryFilter.UNREAD -> ""
             MessageCategoryFilter.TRANSACTIONS -> "AND m.txn_type IS NOT NULL"
             MessageCategoryFilter.OTPS -> "AND m.is_otp = 1"
             MessageCategoryFilter.PROMOS -> "AND m.trai_category = 'P'"
         }
 
+        val hitsById = LinkedHashMap<Long, IndexedSearchHit>()
         val sql = """
             SELECT
                 m.id,
                 m.thread_id,
                 m.sender,
                 m.body,
-                snippet(messages_fts, '[', ']', '…', -1, 14) AS match_snippet,
+                snippet(messages_fts, '$SNIPPET_HIGHLIGHT_START', '$SNIPPET_HIGHLIGHT_END', '…', -1, 14) AS match_snippet,
                 m.timestamp,
                 m.trai_category,
                 m.is_otp,
@@ -356,25 +366,64 @@ object SmsIndexRepository {
             LIMIT ?
         """.trimIndent()
 
-        val hits = mutableListOf<IndexedSearchHit>()
         db.rawQuery(sql, arrayOf(ftsQuery, limit.toString())).use { c ->
             while (c.moveToNext()) {
-                hits.add(readSearchHit(c))
+                val hit = readSearchHit(c)
+                hitsById[hit.id] = hit
             }
         }
-        hits
+
+        val matchingContactNumbers = findNumbersMatchingContactName(context, rawQuery)
+        if (matchingContactNumbers.isNotEmpty()) {
+            val matchingSenders = mutableListOf<String>()
+            db.rawQuery("SELECT DISTINCT sender FROM messages", null).use { c ->
+                while (c.moveToNext()) {
+                    val sender = c.getString(0) ?: continue
+                    if (matchingContactNumbers.any { num ->
+                            sender.equals(num, ignoreCase = true) || areEquivalentPhoneNumbers(sender, num)
+                        }
+                    ) {
+                        matchingSenders.add(sender)
+                    }
+                }
+            }
+            if (matchingSenders.isNotEmpty()) {
+                val placeholders = matchingSenders.joinToString(",") { "?" }
+                val contactSql = """
+                    SELECT
+                        m.id, m.thread_id, m.sender, m.body, m.body AS match_snippet, m.timestamp,
+                        m.trai_category, m.is_otp, m.txn_type, m.amount_paise, m.payment_rail, m.merchant
+                    FROM messages m
+                    WHERE m.sender IN ($placeholders)
+                    $filterClause
+                    ORDER BY m.timestamp DESC
+                    LIMIT ?
+                """.trimIndent()
+                val args = (matchingSenders + limit.toString()).toTypedArray()
+                db.rawQuery(contactSql, args).use { c ->
+                    while (c.moveToNext()) {
+                        val hit = readSearchHit(c)
+                        hitsById.putIfAbsent(hit.id, hit)
+                    }
+                }
+            }
+        }
+
+        hitsById.values
+            .sortedByDescending { it.timestamp }
+            .take(limit)
     }
 
     suspend fun getThreadIdsForFilter(
         context: Context,
         filter: MessageCategoryFilter
     ): Set<Long>? = withContext(Dispatchers.IO) {
-        if (filter == MessageCategoryFilter.ALL) return@withContext null
+        if (filter == MessageCategoryFilter.ALL || filter == MessageCategoryFilter.UNREAD) return@withContext null
         val dbFile = context.applicationContext.getDatabasePath(SmsIndexDatabase.DATABASE_NAME)
         if (!dbFile.exists()) return@withContext emptySet()
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
         val whereClause = when (filter) {
-            MessageCategoryFilter.ALL -> return@withContext null
+            MessageCategoryFilter.ALL, MessageCategoryFilter.UNREAD -> return@withContext null
             MessageCategoryFilter.TRANSACTIONS -> "txn_type IS NOT NULL"
             MessageCategoryFilter.OTPS -> "is_otp = 1"
             MessageCategoryFilter.PROMOS -> "trai_category = 'P'"
@@ -391,7 +440,8 @@ object SmsIndexRepository {
     suspend fun getSpendOverview(
         context: Context,
         sinceTimestampMs: Long,
-        previousSinceTimestampMs: Long? = null
+        previousSinceTimestampMs: Long? = null,
+        previousEndTimestampMs: Long = sinceTimestampMs
     ): SpendOverview = withContext(Dispatchers.IO) {
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
 
@@ -420,7 +470,7 @@ object SmsIndexRepository {
                 FROM messages
                 WHERE txn_type = 'DEBIT' AND timestamp >= ? AND timestamp < ?
                 """.trimIndent(),
-                arrayOf(previousSinceTimestampMs.toString(), sinceTimestampMs.toString())
+                arrayOf(previousSinceTimestampMs.toString(), previousEndTimestampMs.toString())
             ).use { c ->
                 if (c.moveToFirst()) c.getLong(0) else 0L
             }
@@ -483,6 +533,26 @@ object SmsIndexRepository {
             arrayOf(otpCutoffMs.toString())
         ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
+        val otpPreviews = mutableListOf<String>()
+        if (expiredOtps > 0) {
+            db.rawQuery(
+                """
+                SELECT sender, body FROM messages
+                WHERE is_otp = 1 AND timestamp < ?
+                ORDER BY timestamp DESC
+                LIMIT 3
+                """.trimIndent(),
+                arrayOf(otpCutoffMs.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val sender = c.getString(0)
+                    val body = c.getString(1).replace('\n', ' ').trim()
+                    val shortBody = if (body.length > 48) "${body.take(48)}…" else body
+                    otpPreviews.add("$sender: $shortBody")
+                }
+            }
+        }
+
         val mutedPromos = db.rawQuery(
             """
             SELECT COUNT(*) FROM messages
@@ -492,7 +562,11 @@ object SmsIndexRepository {
             null
         ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
-        HygieneCleanupSummary(expiredOtpCount = expiredOtps, mutedPromoCount = mutedPromos)
+        HygieneCleanupSummary(
+            expiredOtpCount = expiredOtps,
+            mutedPromoCount = mutedPromos,
+            expiredOtpPreviews = otpPreviews
+        )
     }
 
     suspend fun deleteExpiredOtps(
@@ -530,18 +604,27 @@ object SmsIndexRepository {
         }
         if (targetIds.isEmpty()) return@withContext 0
 
+        val deletedIds = ArrayList<Long>(targetIds.size)
         for (id in targetIds) {
-            context.contentResolver.delete(
-                Telephony.Sms.CONTENT_URI,
-                "${Telephony.Sms._ID} = ?",
-                arrayOf(id.toString())
-            )
+            val rowsDeleted = try {
+                context.contentResolver.delete(
+                    Telephony.Sms.CONTENT_URI,
+                    "${Telephony.Sms._ID} = ?",
+                    arrayOf(id.toString())
+                )
+            } catch (e: Exception) {
+                0
+            }
+            if (rowsDeleted > 0) {
+                deletedIds.add(id)
+            }
         }
+        if (deletedIds.isEmpty()) return@withContext 0
 
         db.beginTransactionNonExclusive()
         try {
             val deleteStmt = db.compileStatement("DELETE FROM messages WHERE id = ?")
-            for (id in targetIds) {
+            for (id in deletedIds) {
                 deleteStmt.bindLong(1, id)
                 deleteStmt.executeUpdateDelete()
             }
@@ -549,7 +632,7 @@ object SmsIndexRepository {
         } finally {
             db.endTransaction()
         }
-        targetIds.size
+        deletedIds.size
     }
 
     suspend fun exportTransactionsCsv(
@@ -683,71 +766,109 @@ object SmsIndexRepository {
         val db = SmsIndexDatabase.getInstance(context).readableDatabase
         val items = mutableListOf<RecurringBillItem>()
 
-        // 1. Explicit bill reminders and recurring mandate/EMI executions
+        // 1. Explicit bill reminders and recurring mandate/EMI executions (using latest row values)
+        val grouped = LinkedHashMap<String, RecurringBillAccumulator>()
         db.rawQuery(
             """
             SELECT
                 COALESCE(merchant, sender) AS title,
-                MAX(amount_paise) AS latest_amount,
-                COUNT(*) AS cnt,
-                MAX(timestamp) AS last_ts,
-                MAX(is_bill_reminder) AS has_bill,
+                amount_paise,
+                timestamp,
+                is_bill_reminder,
                 metadata
             FROM messages
             WHERE (is_bill_reminder = 1 OR is_recurring = 1) AND timestamp >= ?
-            GROUP BY title
-            ORDER BY last_ts DESC
-            LIMIT 10
+            ORDER BY timestamp DESC, id DESC
             """.trimIndent(),
             arrayOf(sinceTimestampMs.toString())
         ).use { c ->
-            val seenTitles = HashSet<String>()
             while (c.moveToNext()) {
                 val title = c.getString(0)
                 val amount = if (c.isNull(1)) null else c.getLong(1)
-                val count = c.getInt(2)
-                val lastTs = c.getLong(3)
-                val isBill = c.getInt(4) == 1
-                val dueDate = extractDueDate(c.getString(5))
-                seenTitles.add(title)
-                items.add(RecurringBillItem(title, amount, count, lastTs, isBill, dueDate))
-            }
+                val ts = c.getLong(2)
+                val isBill = c.getInt(3) == 1
+                val dueDate = extractDueDate(c.getString(4))
 
-            // 2. Repeated identical-amount debits across >= 2 occurrences (possible subscription)
-            db.rawQuery(
-                """
-                SELECT
-                    COALESCE(merchant, sender) AS title,
-                    amount_paise,
-                    COUNT(*) AS cnt,
-                    MAX(timestamp) AS last_ts
-                FROM messages
-                WHERE txn_type = 'DEBIT' AND amount_paise IS NOT NULL AND timestamp >= ?
-                GROUP BY title, amount_paise
-                HAVING cnt >= 2
-                ORDER BY last_ts DESC
-                LIMIT 10
-                """.trimIndent(),
-                arrayOf(sinceTimestampMs.toString())
-            ).use { repeatedCursor ->
-                while (repeatedCursor.moveToNext()) {
-                    val title = repeatedCursor.getString(0)
-                    if (seenTitles.contains(title)) continue
-                    items.add(
-                        RecurringBillItem(
-                            title = title,
-                            amountPaise = repeatedCursor.getLong(1),
-                            count = repeatedCursor.getInt(2),
-                            lastTimestamp = repeatedCursor.getLong(3),
-                            isBillReminder = false,
-                            dueDate = null
-                        )
+                val acc = grouped[title]
+                if (acc == null) {
+                    grouped[title] = RecurringBillAccumulator(
+                        title = title,
+                        latestAmountPaise = amount,
+                        count = 1,
+                        lastTimestamp = ts,
+                        hasBillReminder = isBill,
+                        latestDueDate = dueDate
                     )
+                } else {
+                    acc.count++
+                    if (acc.latestAmountPaise == null && amount != null) acc.latestAmountPaise = amount
+                    if (isBill) acc.hasBillReminder = true
+                    if (acc.latestDueDate == null && dueDate != null) acc.latestDueDate = dueDate
                 }
+            }
+        }
+
+        val seenTitles = HashSet<String>()
+        grouped.values.take(10).forEach { acc ->
+            seenTitles.add(acc.title)
+            items.add(
+                RecurringBillItem(
+                    title = acc.title,
+                    amountPaise = acc.latestAmountPaise,
+                    count = acc.count,
+                    lastTimestamp = acc.lastTimestamp,
+                    isBillReminder = acc.hasBillReminder,
+                    dueDate = acc.latestDueDate
+                )
+            )
+        }
+
+        // 2. Repeated identical-amount debits across >= 2 occurrences (apply limit after seenTitles filter)
+        var addedRepeated = 0
+        db.rawQuery(
+            """
+            SELECT
+                COALESCE(merchant, sender) AS title,
+                amount_paise,
+                COUNT(*) AS cnt,
+                MAX(timestamp) AS last_ts
+            FROM messages
+            WHERE txn_type = 'DEBIT' AND amount_paise IS NOT NULL AND timestamp >= ?
+            GROUP BY title, amount_paise
+            HAVING cnt >= 2
+            ORDER BY last_ts DESC
+            LIMIT 25
+            """.trimIndent(),
+            arrayOf(sinceTimestampMs.toString())
+        ).use { repeatedCursor ->
+            while (repeatedCursor.moveToNext() && addedRepeated < 10) {
+                val title = repeatedCursor.getString(0)
+                if (seenTitles.contains(title)) continue
+                seenTitles.add(title)
+                addedRepeated++
+                items.add(
+                    RecurringBillItem(
+                        title = title,
+                        amountPaise = repeatedCursor.getLong(1),
+                        count = repeatedCursor.getInt(2),
+                        lastTimestamp = repeatedCursor.getLong(3),
+                        isBillReminder = false,
+                        dueDate = null
+                    )
+                )
             }
         }
         items
     }
+
+    private data class RecurringBillAccumulator(
+        val title: String,
+        var latestAmountPaise: Long?,
+        var count: Int,
+        val lastTimestamp: Long,
+        var hasBillReminder: Boolean,
+        var latestDueDate: String?
+    )
 
     suspend fun getMessagesByMerchant(
         context: Context,
@@ -836,22 +957,27 @@ object SmsIndexRepository {
         return cal.timeInMillis
     }
 
-    fun computePreviousSinceTimestampMs(
+    fun computePreviousPeriodWindowMs(
         timeframe: InsightsTimeframe,
         nowMs: Long = System.currentTimeMillis()
-    ): Long? {
+    ): Pair<Long, Long>? {
         val currentStart = computeSinceTimestampMs(timeframe, nowMs)
+        val elapsedMs = (nowMs - currentStart).coerceAtLeast(0L)
         val cal = Calendar.getInstance().apply {
             timeInMillis = currentStart
         }
         return when (timeframe) {
             InsightsTimeframe.THIS_MONTH -> {
                 cal.add(Calendar.MONTH, -1)
-                cal.timeInMillis
+                val prevStart = cal.timeInMillis
+                val prevEnd = minOf(currentStart, prevStart + elapsedMs)
+                prevStart to prevEnd
             }
             InsightsTimeframe.LAST_3_MONTHS -> {
                 cal.add(Calendar.MONTH, -3)
-                cal.timeInMillis
+                val prevStart = cal.timeInMillis
+                val prevEnd = minOf(currentStart, prevStart + elapsedMs)
+                prevStart to prevEnd
             }
             InsightsTimeframe.ALL_TIME -> null
         }

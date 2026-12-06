@@ -46,7 +46,7 @@ class SmsIndexDatabase private constructor(context: Context) :
         db.execSQL("DROP TRIGGER IF EXISTS messages_au")
         db.execSQL("DROP TABLE IF EXISTS messages_fts")
         db.execSQL("DROP TABLE IF EXISTS messages")
-        db.execSQL("DROP TABLE IF EXISTS muted_senders")
+        // Preserve muted_senders across index rebuilds/migrations
         db.execSQL("DROP TABLE IF EXISTS sync_state")
         onCreate(db)
     }

@@ -8,7 +8,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -39,6 +40,10 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 /**
  * Stateful wrapper retained for standalone screen callers and isolated UI tests.
@@ -110,6 +115,9 @@ fun ChatScreen(
     hasMoreMessages: Boolean,
     initialDraft: String = "",
     onDraftConsumed: () -> Unit = {},
+    draftText: String? = null,
+    onDraftChange: ((String) -> Unit)? = null,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     availableSims: List<SmsSimInfo> = emptyList(),
     selectedSubscriptionId: Int? = null,
     onSimSelected: (Int) -> Unit = {},
@@ -122,10 +130,18 @@ fun ChatScreen(
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
-    val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
 
-    var messageText by remember { mutableStateOf("") }
+    var internalMessageText by remember(address) { mutableStateOf("") }
+    val messageText = draftText ?: internalMessageText
+    val updateMessageText: (String) -> Unit = { newValue ->
+        if (onDraftChange != null) {
+            onDraftChange(newValue)
+        } else {
+            internalMessageText = newValue
+        }
+    }
     var selectedMessageForActions by remember { mutableStateOf<ChatMessage?>(null) }
     var pendingUrlEntity by remember { mutableStateOf<ParsedLinkEntity?>(null) }
     var pendingPhoneEntity by remember { mutableStateOf<ParsedLinkEntity?>(null) }
@@ -136,9 +152,9 @@ fun ChatScreen(
     }
     val senderTrai = remember(address) { SmsParser.extractTraiCategory(address) }
 
-    LaunchedEffect(initialDraft) {
-        if (initialDraft.isNotEmpty()) {
-            messageText = initialDraft
+    LaunchedEffect(initialDraft, draftText) {
+        if (draftText == null && initialDraft.isNotEmpty()) {
+            internalMessageText = initialDraft
             onDraftConsumed()
         }
     }
@@ -156,11 +172,21 @@ fun ChatScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (isSenderMuted) {
+                        val subtitleParts = buildList {
+                            if (address.isNotBlank() && address != contactName) {
+                                add(address)
+                            }
+                            if (isSenderMuted) {
+                                add("Notifications muted")
+                            }
+                        }
+                        if (subtitleParts.isNotEmpty()) {
                             Text(
-                                text = "Notifications muted",
+                                text = subtitleParts.joinToString(" · "),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -248,7 +274,7 @@ fun ChatScreen(
                     }
                     OutlinedTextField(
                         value = messageText,
-                        onValueChange = { messageText = it },
+                        onValueChange = updateMessageText,
                         modifier = Modifier.weight(1f),
                         placeholder = { Text("Type a message") },
                         shape = RoundedCornerShape(24.dp),
@@ -263,8 +289,13 @@ fun ChatScreen(
                         onClick = {
                             if (messageText.isNotBlank()) {
                                 val outgoingText = messageText
-                                messageText = ""
+                                updateMessageText("")
                                 onSendMessage(outgoingText)
+                                scope.launch {
+                                    if (listState.layoutInfo.totalItemsCount > 0) {
+                                        listState.scrollToItem(0)
+                                    }
+                                }
                             }
                         }
                     ) {
@@ -299,6 +330,7 @@ fun ChatScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
@@ -306,7 +338,16 @@ fun ChatScreen(
                     contentPadding = PaddingValues(vertical = 8.dp),
                     reverseLayout = true
                 ) {
-                    items(messages, key = { it.id }) { msg ->
+                    itemsIndexed(messages, key = { _, it -> it.id }) { index, msg ->
+                        val dayHeader = remember(msg.id, msg.timestamp, messages.getOrNull(index + 1)?.timestamp) {
+                            val currentBucket = dayBucketKey(msg.timestamp)
+                            val olderBucket = messages.getOrNull(index + 1)?.let { dayBucketKey(it.timestamp) }
+                            if (currentBucket > 0L && currentBucket != olderBucket) {
+                                formatDayHeader(msg.timestamp)
+                            } else {
+                                null
+                            }
+                        }
                         val timeString = remember(msg.id, msg.formattedTime) {
                             msg.formattedTime.ifEmpty { SmsRepository.formatTimestamp(msg.timestamp) }
                         }
@@ -316,8 +357,8 @@ fun ChatScreen(
                         val urlEntities = remember(entities) {
                             entities.filter { it.type == LinkEntityType.URL }
                         }
-                        val otpCode = remember(msg.id, msg.body, msg.isMe, address) {
-                            if (!msg.isMe) SmsParser.extractOtpCode(address, msg.body) else null
+                        val otpCode = remember(msg.id, msg.body, msg.isMe) {
+                            if (!msg.isMe) SmsParser.extractOtpCode(msg.body) else null
                         }
                         val linkColor = if (msg.isMe) {
                             MaterialTheme.colorScheme.onPrimaryContainer
@@ -342,6 +383,26 @@ fun ChatScreen(
                                 .padding(vertical = 4.dp),
                             horizontalAlignment = if (msg.isMe) Alignment.End else Alignment.Start
                         ) {
+                            if (dayHeader != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                    ) {
+                                        Text(
+                                            text = dayHeader,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Surface(
                                 shape = bubbleShape,
                                 color = if (msg.isMe) {
@@ -595,7 +656,7 @@ fun ChatScreen(
             val msg = selectedMessageForActions!!
             AlertDialog(
                 onDismissRequest = { selectedMessageForActions = null },
-                title = { Text("Delete Message") },
+                title = { Text("Message Actions") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -611,8 +672,14 @@ fun ChatScreen(
                         ) {
                             Text("Copy message text")
                         }
+                        Divider()
                         Text(
-                            text = "Are you sure you want to delete this message?",
+                            text = "Delete Message",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = "Remove this message from your inbox? This cannot be undone.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
@@ -634,6 +701,24 @@ fun ChatScreen(
             )
         }
     }
+}
+
+private fun dayBucketKey(timestampMs: Long): Long {
+    if (timestampMs <= 0L) return 0L
+    val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
+    return (cal.get(Calendar.YEAR).toLong() * 1000L) + cal.get(Calendar.DAY_OF_YEAR).toLong()
+}
+
+private fun formatDayHeader(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val targetKey = dayBucketKey(timestampMs)
+    val todayKey = dayBucketKey(nowMs)
+    if (targetKey == todayKey) return "Today"
+    val yesterdayCal = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+    if (targetKey == dayBucketKey(yesterdayCal.timeInMillis)) return "Yesterday"
+    return SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestampMs))
 }
 
 private fun buildLinkedMessageText(
