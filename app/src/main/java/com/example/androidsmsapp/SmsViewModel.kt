@@ -47,10 +47,35 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
     private val _scrollPosition = MutableStateFlow(ConversationScrollPosition())
     val scrollPosition: StateFlow<ConversationScrollPosition> = _scrollPosition.asStateFlow()
 
+    private val _pendingDraftText = MutableStateFlow("")
+    val pendingDraftText: StateFlow<String> = _pendingDraftText.asStateFlow()
+
+    private val _pendingLaunchTarget = MutableStateFlow<SmsLaunchTarget?>(null)
+    val pendingLaunchTarget: StateFlow<SmsLaunchTarget?> = _pendingLaunchTarget.asStateFlow()
+
     private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
     private var conversationsStale = true
     private var startedObserving = false
     private var conversationLoadJob: Job? = null
+
+    fun setPendingLaunchTarget(target: SmsLaunchTarget) {
+        _pendingLaunchTarget.value = target
+    }
+
+    fun consumePendingLaunchTarget() {
+        val target = _pendingLaunchTarget.value ?: return
+        _pendingLaunchTarget.value = null
+        val address = target.address ?: return
+        if (target.threadId != null) {
+            openChat(target.threadId, address, target.initialBody)
+        } else {
+            openChatWithNumber(address, target.initialBody)
+        }
+    }
+
+    fun clearPendingDraft() {
+        _pendingDraftText.value = ""
+    }
 
     fun saveScrollPosition(index: Int, offset: Int, anchorThreadId: Long?) {
         _scrollPosition.value = ConversationScrollPosition(index, offset, anchorThreadId)
@@ -83,7 +108,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openChat(threadId: Long, address: String) {
+    fun openChat(threadId: Long, address: String, initialDraft: String? = null) {
         currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
         _activeChat.value = ActiveChat(threadId, address)
         ActiveChatTracker.setActiveThread(threadId)
@@ -91,6 +116,9 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         _currentContactName.value = getCachedContactName(address) ?: address
         _messages.value = emptyList()
         _hasMoreMessages.value = false
+        if (!initialDraft.isNullOrEmpty()) {
+            _pendingDraftText.value = initialDraft
+        }
 
         viewModelScope.launch {
             SmsRepository.markThreadAsRead(getApplication(), threadId)
@@ -101,11 +129,11 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openChatWithNumber(rawNumber: String) {
+    fun openChatWithNumber(rawNumber: String, initialDraft: String? = null) {
         if (rawNumber.isBlank()) return
         viewModelScope.launch {
             val threadId = SmsRepository.getOrCreateThreadId(getApplication(), rawNumber)
-            openChat(threadId, rawNumber)
+            openChat(threadId, rawNumber, initialDraft)
         }
     }
 
@@ -124,6 +152,7 @@ class SmsViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeChat() {
         _activeChat.value = null
+        _pendingDraftText.value = ""
         ActiveChatTracker.setActiveThread(null)
         _messages.value = emptyList()
         _hasMoreMessages.value = false

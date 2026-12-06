@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.Intent
+import android.net.Uri
 import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Telephony
@@ -130,7 +131,7 @@ class MainActivityBehaviourTest {
                 smsProvider.allMessages().first().read == 1
             }
             composeRule.onNodeWithText("Unread from notification").assertIsDisplayed()
-            assert(shadowOf(notificationManager).allNotifications.isEmpty())
+            org.junit.Assert.assertTrue(shadowOf(notificationManager).allNotifications.isEmpty())
         }
     }
 
@@ -199,6 +200,53 @@ class MainActivityBehaviourTest {
             }
             composeRule.onNodeWithText("Thread body 4").assertIsDisplayed()
             composeRule.onNodeWithText("Thread body 25").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun externalPhoneAppSendToIntent_opensContactChatDirectly() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        contactsProvider.addContact("1", "Alice", "+15551112222")
+        smsProvider.seedMessage(
+            "+15551112222",
+            "Previous chat message",
+            date = 5000L,
+            type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+            threadId = 77L
+        )
+
+        val phoneIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:%2B1%20555-111-2222"))
+
+        ActivityScenario.launch<MainActivity>(phoneIntent).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Previous chat message").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Alice").assertIsDisplayed()
+            composeRule.onNodeWithText("Previous chat message").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun externalActionViewSmsIntent_opensChatAndPrefillsBody() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+        contactsProvider.addContact("2", "Bob", "+15553334444")
+
+        val externalIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("sms:+15553334444?body=On%20my%20way")
+        )
+
+        ActivityScenario.launch<MainActivity>(externalIntent).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Bob").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("On my way").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Bob").assertIsDisplayed()
+            composeRule.onNodeWithText("On my way").assertIsDisplayed()
         }
     }
 }

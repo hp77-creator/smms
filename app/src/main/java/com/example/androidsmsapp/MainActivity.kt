@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,7 +34,9 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: SmsViewModel by viewModels()
+    private val viewModel: SmsViewModel by viewModels {
+        ViewModelProvider.AndroidViewModelFactory(application)
+    }
 
     private val roleRequestLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -45,7 +48,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private var isDefaultSmsApp by mutableStateOf(false)
-    private var pendingChatIntent by mutableStateOf<ActiveChat?>(null)
 
     @OptIn(ExperimentalPermissionsApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,11 +85,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    LaunchedEffect(isDefaultSmsApp, pendingChatIntent) {
-                        val target = pendingChatIntent
-                        if (isDefaultSmsApp && target != null) {
-                            viewModel.openChat(target.threadId, target.address)
-                            pendingChatIntent = null
+                    val pendingLaunchTarget by viewModel.pendingLaunchTarget.collectAsState()
+                    LaunchedEffect(isDefaultSmsApp, pendingLaunchTarget) {
+                        if (isDefaultSmsApp && pendingLaunchTarget != null) {
+                            viewModel.consumePendingLaunchTarget()
                         }
                     }
 
@@ -98,6 +99,7 @@ class MainActivity : ComponentActivity() {
                         val messages by viewModel.messages.collectAsState()
                         val contactName by viewModel.currentContactName.collectAsState()
                         val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
+                        val pendingDraftText by viewModel.pendingDraftText.collectAsState()
 
                         AnimatedContent(
                             targetState = activeChat,
@@ -138,6 +140,8 @@ class MainActivity : ComponentActivity() {
                                     contactName = contactName,
                                     messages = messages,
                                     hasMoreMessages = hasMoreMessages,
+                                    initialDraft = pendingDraftText,
+                                    onDraftConsumed = { viewModel.clearPendingDraft() },
                                     onLoadMore = { viewModel.loadMoreMessages() },
                                     onSendMessage = { text -> viewModel.sendMessage(text) },
                                     onDeleteMessage = { msgId -> viewModel.deleteMessage(msgId) },
@@ -164,14 +168,18 @@ class MainActivity : ComponentActivity() {
         checkDefaultSmsApp()
     }
 
-    private fun handleDeepLinkIntent(intent: Intent?) {
-        if (intent == null) return
-        val threadId = intent.getLongExtra(NotificationHelper.EXTRA_THREAD_ID, -1L)
-        val address = intent.getStringExtra(NotificationHelper.EXTRA_ADDRESS)
-        if (threadId != -1L && !address.isNullOrBlank()) {
-            pendingChatIntent = ActiveChat(threadId, address)
-            intent.removeExtra(NotificationHelper.EXTRA_THREAD_ID)
-            intent.removeExtra(NotificationHelper.EXTRA_ADDRESS)
+    internal fun handleDeepLinkIntent(intent: Intent?) {
+        val target = parseSmsLaunchIntent(intent) ?: return
+        viewModel.setPendingLaunchTarget(target)
+        intent?.apply {
+            data = null
+            action = null
+            removeExtra(NotificationHelper.EXTRA_THREAD_ID)
+            removeExtra(NotificationHelper.EXTRA_ADDRESS)
+            removeExtra("address")
+            removeExtra(Intent.EXTRA_PHONE_NUMBER)
+            removeExtra("sms_body")
+            removeExtra(Intent.EXTRA_TEXT)
         }
     }
 
