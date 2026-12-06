@@ -37,16 +37,19 @@ jobs:
         import json, os
         with open("app/build/outputs/apk/debug/output-metadata.json", "r", encoding="utf-8") as f:
             elem = json.load(f)["elements"][0]
+        full_version = str(elem["versionName"])
+        base_version = full_version.split("+", 1)[0]
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-            out.write(f"version_name={elem['versionName']}\n")
+            out.write(f"base_version={base_version}\n")
+            out.write(f"version_name={full_version}\n")
             out.write(f"version_code={elem['versionCode']}\n")
         EOF
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: build-${{ github.run_number }}
-        name: "v${{ steps.apk_meta.outputs.version_name }} (Build #${{ github.run_number }})"
+        tag_name: "v${{ steps.apk_meta.outputs.base_version }}-build.${{ github.run_number }}"
+        name: "v${{ steps.apk_meta.outputs.base_version }} (Build #${{ github.run_number }})"
         body: |
           Automated APK build generated from `${{ github.ref_name }}`.
           - **Version:** `${{ steps.apk_meta.outputs.version_name }}` (`versionCode` `${{ steps.apk_meta.outputs.version_code }}`)
