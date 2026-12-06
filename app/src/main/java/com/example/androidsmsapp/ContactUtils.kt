@@ -100,7 +100,6 @@ fun getContactName(context: Context, phoneNumber: String): String {
     } catch (e: Exception) {
         e.printStackTrace()
     }
-
     contactCache[cacheKey] = contactName
     return contactName
 }
