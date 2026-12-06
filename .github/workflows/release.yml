@@ -30,10 +30,25 @@ jobs:
     - name: Build Debug APK
       run: gradle assembleDebug
 
+    - name: Read APK version metadata
+      id: apk_meta
+      run: |
+        python3 - <<'EOF'
+        import json, os
+        with open("app/build/outputs/apk/debug/output-metadata.json", "r", encoding="utf-8") as f:
+            elem = json.load(f)["elements"][0]
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"version_name={elem['versionName']}\n")
+            out.write(f"version_code={elem['versionCode']}\n")
+        EOF
+
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
         tag_name: build-${{ github.run_number }}
-        name: Automatic Build #${{ github.run_number }}
-        body: "Automated APK build generated from the main branch."
+        name: "v${{ steps.apk_meta.outputs.version_name }} (Build #${{ github.run_number }})"
+        body: |
+          Automated APK build generated from `${{ github.ref_name }}`.
+          - **Version:** `${{ steps.apk_meta.outputs.version_name }}` (`versionCode` `${{ steps.apk_meta.outputs.version_code }}`)
+        generate_release_notes: true
         files: app/build/outputs/apk/debug/app-debug.apk
