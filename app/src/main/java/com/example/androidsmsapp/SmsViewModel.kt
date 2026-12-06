@@ -1,0 +1,169 @@
+package com.example.androidsmsapp
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class ActiveChat(
+    val threadId: Long,
+    val address: String
+)
+
+/**
+ * Holds conversation list and active chat state across configuration changes
+ * with a single debounced ContentObserver for SMS and Contact updates.
+ */
+class SmsViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val _conversations = MutableStateFlow<List<Conversation>>(emptyList())
+    val conversations: StateFlow<List<Conversation>> = _conversations.asStateFlow()
+
+    private val _activeChat = MutableStateFlow<ActiveChat?>(null)
+    val activeChat: StateFlow<ActiveChat?> = _activeChat.asStateFlow()
+
+    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    private val _currentContactName = MutableStateFlow("")
+    val currentContactName: StateFlow<String> = _currentContactName.asStateFlow()
+
+    private val _hasMoreMessages = MutableStateFlow(false)
+    val hasMoreMessages: StateFlow<Boolean> = _hasMoreMessages.asStateFlow()
+
+    private var currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
+    private var conversationsStale = true
+    private var startedObserving = false
+
+    fun startObserving() {
+        if (startedObserving) return
+        startedObserving = true
+
+        refreshVisibleData()
+        viewModelScope.launch {
+            SmsRepository.observeSmsAndContactChanges(getApplication()).collect {
+                if (_activeChat.value == null) {
+                    loadConversationsInternal()
+                } else {
+                    conversationsStale = true
+                    loadMessagesInternal()
+                }
+            }
+        }
+    }
+
+    fun refreshVisibleData() {
+        viewModelScope.launch {
+            if (_activeChat.value == null) {
+                loadConversationsInternal()
+            } else {
+                loadMessagesInternal()
+            }
+        }
+    }
+
+    fun openChat(threadId: Long, address: String) {
+        currentMessageLimit = SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
+        _activeChat.value = ActiveChat(threadId, address)
+        ActiveChatTracker.setActiveThread(threadId)
+        _currentContactName.value = address
+        _messages.value = emptyList()
+        _hasMoreMessages.value = false
+
+        viewModelScope.launch {
+            loadMessagesInternal()
+            _currentContactName.value = withContext(Dispatchers.IO) {
+                getContactName(getApplication(), address)
+            }
+        }
+    }
+
+    fun openChatWithNumber(rawNumber: String) {
+        if (rawNumber.isBlank()) return
+        viewModelScope.launch {
+            val threadId = SmsRepository.getOrCreateThreadId(getApplication(), rawNumber)
+            openChat(threadId, rawNumber)
+        }
+    }
+
+    fun openChatFromContactUri(uri: Uri) {
+        viewModelScope.launch {
+            val cleanNumber = withContext(Dispatchers.IO) {
+                getPhoneNumberFromContactUri(getApplication(), uri)
+                    ?.replace(Regex("[^0-9+]"), "")
+            }
+            if (!cleanNumber.isNullOrBlank()) {
+                val threadId = SmsRepository.getOrCreateThreadId(getApplication(), cleanNumber)
+                openChat(threadId, cleanNumber)
+            }
+        }
+    }
+
+    fun closeChat() {
+        _activeChat.value = null
+        ActiveChatTracker.setActiveThread(null)
+        _messages.value = emptyList()
+        _hasMoreMessages.value = false
+        if (conversationsStale) {
+            viewModelScope.launch {
+                loadConversationsInternal()
+            }
+        }
+    }
+
+    fun loadMoreMessages() {
+        if (!_hasMoreMessages.value || _activeChat.value == null) return
+        currentMessageLimit += SmsRepository.DEFAULT_MESSAGE_PAGE_SIZE
+        viewModelScope.launch {
+            loadMessagesInternal()
+        }
+    }
+
+    fun sendMessage(body: String) {
+        val chat = _activeChat.value ?: return
+        if (body.isBlank()) return
+        viewModelScope.launch {
+            SmsRepository.sendSms(getApplication(), chat.address, body)
+            conversationsStale = true
+            loadMessagesInternal()
+        }
+    }
+
+    fun deleteConversation(threadId: Long) {
+        viewModelScope.launch {
+            SmsRepository.deleteConversation(getApplication(), threadId)
+            loadConversationsInternal()
+        }
+    }
+
+    fun deleteMessage(messageId: Long) {
+        viewModelScope.launch {
+            SmsRepository.deleteMessage(getApplication(), messageId)
+            conversationsStale = true
+            loadMessagesInternal()
+        }
+    }
+
+    private suspend fun loadConversationsInternal() {
+        conversationsStale = false
+        _conversations.value = SmsRepository.loadConversations(getApplication())
+    }
+
+    private suspend fun loadMessagesInternal() {
+        val chat = _activeChat.value ?: return
+        val page = SmsRepository.loadMessagesPage(getApplication(), chat.threadId, currentMessageLimit)
+        _messages.value = page.messages
+        _hasMoreMessages.value = page.hasMore
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        ActiveChatTracker.setActiveThread(null)
+    }
+}

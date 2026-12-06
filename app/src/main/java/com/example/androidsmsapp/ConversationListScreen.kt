@@ -1,9 +1,11 @@
 package com.example.androidsmsapp
 
 import android.content.Context
-import android.database.Cursor
-import android.provider.Telephony
-import androidx.compose.foundation.clickable
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -12,47 +14,77 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import android.net.Uri
-import android.database.ContentObserver
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-data class Conversation(val threadId: Long, val address: String, val snippet: String, val contactName: String)
+/**
+ * Stateful wrapper retained for standalone screen callers and isolated UI tests.
+ */
+@Composable
+fun ConversationListScreen(context: Context, onChatSelected: (Long, String) -> Unit) {
+    var conversations by remember { mutableStateOf<List<Conversation>>(emptyList()) }
+    var refreshTrigger by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(context) {
+        SmsRepository.observeSmsAndContactChanges(context).collect {
+            refreshTrigger++
+        }
+    }
+
+    LaunchedEffect(refreshTrigger) {
+        conversations = SmsRepository.loadConversations(context)
+    }
+
+    ConversationListScreen(
+        conversations = conversations,
+        onChatSelected = onChatSelected,
+        onCreateChatWithNumber = { number ->
+            scope.launch {
+                val threadId = SmsRepository.getOrCreateThreadId(context, number)
+                onChatSelected(threadId, number)
+            }
+        },
+        onCreateChatFromContactUri = { uri ->
+            scope.launch {
+                val cleanNumber = withContext(Dispatchers.IO) {
+                    getPhoneNumberFromContactUri(context, uri)
+                        ?.replace(Regex("[^0-9+]"), "")
+                }
+                if (!cleanNumber.isNullOrBlank()) {
+                    val threadId = SmsRepository.getOrCreateThreadId(context, cleanNumber)
+                    onChatSelected(threadId, cleanNumber)
+                }
+            }
+        },
+        onDeleteConversation = { threadId ->
+            scope.launch {
+                SmsRepository.deleteConversation(context, threadId)
+                refreshTrigger++
+            }
+        }
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationListScreen(
-    context: Context,
     conversations: List<Conversation>,
     onChatSelected: (Long, String) -> Unit,
-    onRefresh: () -> Unit = {}
+    onCreateChatWithNumber: (String) -> Unit,
+    onCreateChatFromContactUri: (Uri) -> Unit,
+    onDeleteConversation: (Long) -> Unit
 ) {
     var showNewMessageDialog by remember { mutableStateOf(false) }
     var conversationToDelete by remember { mutableStateOf<Conversation?>(null) }
-    val scope = rememberCoroutineScope()
 
     val contactPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickContact()
     ) { uri: Uri? ->
         if (uri != null) {
-            scope.launch(Dispatchers.IO) {
-                val phoneNumber = getPhoneNumberFromContactUri(context, uri)
-                if (phoneNumber != null) {
-                    val cleanNumber = phoneNumber.replace(Regex("[^0-9+]"), "")
-                    val threadId = Telephony.Threads.getOrCreateThreadId(context, cleanNumber)
-                    withContext(Dispatchers.Main) {
-                        showNewMessageDialog = false
-                        onChatSelected(threadId, cleanNumber)
-                    }
-                }
-            }
+            showNewMessageDialog = false
+            onCreateChatFromContactUri(uri)
         }
     }
 
@@ -105,12 +137,7 @@ fun ConversationListScreen(
                     Button(onClick = {
                         showNewMessageDialog = false
                         if (newNumber.isNotBlank()) {
-                            scope.launch(Dispatchers.IO) {
-                                val threadId = Telephony.Threads.getOrCreateThreadId(context, newNumber)
-                                withContext(Dispatchers.Main) {
-                                    onChatSelected(threadId, newNumber)
-                                }
-                            }
+                            onCreateChatWithNumber(newNumber)
                         }
                     }) {
                         Text("Chat")
@@ -133,10 +160,7 @@ fun ConversationListScreen(
                     Button(onClick = {
                         val threadId = conversationToDelete!!.threadId
                         conversationToDelete = null
-                        scope.launch {
-                            deleteConversation(context, threadId)
-                            onRefresh()
-                        }
+                        onDeleteConversation(threadId)
                     }) {
                         Text("Delete")
                     }
@@ -151,18 +175,17 @@ fun ConversationListScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ConversationItem(conversation: Conversation, onClick: () -> Unit, onLongClick: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .pointerInput(conversation.threadId) {
-                detectTapGestures(
-                    onTap = { onClick() },
-                    onLongPress = { onLongClick() }
-                )
-            },
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Column(
@@ -185,42 +208,8 @@ fun ConversationItem(conversation: Conversation, onClick: () -> Unit, onLongClic
     }
 }
 
-suspend fun deleteConversation(context: Context, threadId: Long) = withContext(Dispatchers.IO) {
-    context.contentResolver.delete(
-        Telephony.Sms.CONTENT_URI,
-        "${Telephony.Sms.THREAD_ID} = ?",
-        arrayOf(threadId.toString())
-    )
-}
+suspend fun deleteConversation(context: Context, threadId: Long) =
+    SmsRepository.deleteConversation(context, threadId)
 
-suspend fun loadConversations(context: Context): List<Conversation> = withContext(Dispatchers.IO) {
-    val list = mutableListOf<Conversation>()
-    val cursor: Cursor? = context.contentResolver.query(
-        Telephony.Sms.CONTENT_URI,
-        arrayOf(Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
-        null,
-        null,
-        Telephony.Sms.DEFAULT_SORT_ORDER
-    )
-
-    cursor?.use {
-        val threadIdIndex = it.getColumnIndexOrThrow(Telephony.Sms.THREAD_ID)
-        val addressIndex = it.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
-        val bodyIndex = it.getColumnIndexOrThrow(Telephony.Sms.BODY)
-        
-        // Group by thread ID instead of address
-        val seenThreads = mutableSetOf<Long>()
-
-        while (it.moveToNext()) {
-            val threadId = it.getLong(threadIdIndex)
-            val address = it.getString(addressIndex) ?: "Unknown"
-            val body = it.getString(bodyIndex) ?: ""
-            if (!seenThreads.contains(threadId)) {
-                seenThreads.add(threadId)
-                val contactName = getContactName(context, address)
-                list.add(Conversation(threadId, address, body, contactName))
-            }
-        }
-    }
-    list
-}
+suspend fun loadConversations(context: Context): List<Conversation> =
+    SmsRepository.loadConversations(context)
