@@ -29,6 +29,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -39,7 +40,8 @@ data class Conversation(
     val address: String,
     val snippet: String,
     val contactName: String,
-    val timestamp: Long = 0L
+    val timestamp: Long = 0L,
+    val unreadCount: Int = 0
 )
 
 @Immutable
@@ -92,10 +94,33 @@ object SmsRepository {
     private val messageTimeFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("MMM dd, hh:mm a", Locale.getDefault())
 
+    private val sameDayTimeFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("hh:mm a", Locale.getDefault())
+
+    private val sameYearDateFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MMM dd", Locale.getDefault())
+
+    private val fullDateFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MM/dd/yy", Locale.getDefault())
+
     internal fun formatTimestamp(timestamp: Long): String {
         return Instant.ofEpochMilli(timestamp)
             .atZone(ZoneId.systemDefault())
             .format(messageTimeFormatter)
+    }
+
+    internal fun formatConversationTime(timestamp: Long): String {
+        if (timestamp <= 0L) return ""
+        val zone = ZoneId.systemDefault()
+        val zoned = Instant.ofEpochMilli(timestamp).atZone(zone)
+        val msgDate = zoned.toLocalDate()
+        val today = LocalDate.now(zone)
+        return when {
+            msgDate == today -> zoned.format(sameDayTimeFormatter)
+            msgDate == today.minusDays(1) -> "Yesterday"
+            msgDate.year == today.year -> zoned.format(sameYearDateFormatter)
+            else -> zoned.format(fullDateFormatter)
+        }
     }
 
     /**
@@ -170,12 +195,16 @@ object SmsRepository {
         }
         emit(quickList)
 
-        // Resolve contact names for the first page in bulk
+        // Resolve contact names and unread counts for the first page in bulk
         val contactsStartMs = SystemClock.elapsedRealtime()
         val initialNames = preloadContactNames(context, quickList.map { it.address })
+        val unreadCounts = queryUnreadCountsByThread(context)
         val contactsMs = SystemClock.elapsedRealtime() - contactsStartMs
         val resolvedInitial = quickList.map { thread ->
-            thread.copy(contactName = initialNames[thread.address] ?: thread.address)
+            thread.copy(
+                contactName = initialNames[thread.address] ?: thread.address,
+                unreadCount = unreadCounts[thread.threadId] ?: 0
+            )
         }
         emit(resolvedInitial)
 
@@ -183,7 +212,10 @@ object SmsRepository {
             val fullBatch = queryThreads(context, limit = Int.MAX_VALUE)
             val allNames = preloadContactNames(context, fullBatch.threads.map { it.address })
             fullBatch.threads.map { thread ->
-                thread.copy(contactName = allNames[thread.address] ?: thread.address)
+                thread.copy(
+                    contactName = allNames[thread.address] ?: thread.address,
+                    unreadCount = unreadCounts[thread.threadId] ?: 0
+                )
             }
         } else {
             resolvedInitial
@@ -209,12 +241,41 @@ object SmsRepository {
         }
 
         val contactNames = preloadContactNames(context, batch.threads.map { it.address })
+        val unreadCounts = queryUnreadCountsByThread(context)
         val result = batch.threads.map { thread ->
-            thread.copy(contactName = contactNames[thread.address] ?: thread.address)
+            thread.copy(
+                contactName = contactNames[thread.address] ?: thread.address,
+                unreadCount = unreadCounts[thread.threadId] ?: 0
+            )
         }
         saveSnapshot(context, result)
         Log.d(TAG, "loadConversations: ${SystemClock.elapsedRealtime() - startMs}ms count=${result.size}")
         result
+    }
+
+    private fun queryUnreadCountsByThread(context: Context): Map<Long, Int> {
+        val counts = HashMap<Long, Int>()
+        try {
+            val cursor = context.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf(Telephony.Sms.THREAD_ID),
+                "${Telephony.Sms.READ} = 0",
+                null,
+                null
+            ) ?: return counts
+
+            cursor.use {
+                val threadIdx = it.getColumnIndex(Telephony.Sms.THREAD_ID)
+                if (threadIdx == -1) return counts
+                while (it.moveToNext()) {
+                    val threadId = it.getLong(threadIdx)
+                    counts[threadId] = (counts[threadId] ?: 0) + 1
+                }
+            }
+        } catch (e: Exception) {
+            // Best-effort unread badge counts
+        }
+        return counts
     }
 
     private data class ThreadBatch(
@@ -368,7 +429,8 @@ object SmsRepository {
                         address = obj.getString("a"),
                         snippet = obj.getString("s"),
                         contactName = obj.getString("c"),
-                        timestamp = obj.optLong("d", 0L)
+                        timestamp = obj.optLong("d", 0L),
+                        unreadCount = obj.optInt("u", 0)
                     )
                 )
             }
@@ -391,6 +453,7 @@ object SmsRepository {
                         put("s", c.snippet)
                         put("c", c.contactName)
                         put("d", c.timestamp)
+                        put("u", c.unreadCount)
                     }
                 )
             }

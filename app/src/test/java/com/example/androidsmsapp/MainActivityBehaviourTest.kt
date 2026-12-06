@@ -5,12 +5,20 @@ import android.app.Application
 import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.Intent
+import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Telephony
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -59,7 +67,7 @@ class MainActivityBehaviourTest {
         assert(!roleManager.isRoleHeld(RoleManager.ROLE_SMS))
 
         ActivityScenario.launch(MainActivity::class.java).use {
-            composeRule.onNodeWithText("Welcome to your ad-free SMS app!").assertIsDisplayed()
+            composeRule.onNodeWithText("Welcome to SiftMS").assertIsDisplayed()
             composeRule.onNodeWithText("Set as Default").assertIsDisplayed()
             composeRule.onNodeWithText("Messages").assertDoesNotExist()
         }
@@ -79,11 +87,11 @@ class MainActivityBehaviourTest {
 
             // Navigate into ChatScreen
             composeRule.onNodeWithText("Alice").performClick()
-            composeRule.onNodeWithText("Alice: See you soon").assertIsDisplayed()
-            composeRule.onNodeWithText("Back").assertIsDisplayed()
+            composeRule.onNodeWithText("See you soon").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Back").assertIsDisplayed()
 
             // Navigate back to ConversationListScreen
-            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithContentDescription("Back").performClick()
             composeRule.onNodeWithText("Messages").assertIsDisplayed()
         }
     }
@@ -121,8 +129,76 @@ class MainActivityBehaviourTest {
             composeRule.waitUntil(timeoutMillis = 3000) {
                 smsProvider.allMessages().first().read == 1
             }
-            composeRule.onNodeWithText("Alice: Unread from notification").assertIsDisplayed()
+            composeRule.onNodeWithText("Unread from notification").assertIsDisplayed()
             assert(shadowOf(notificationManager).allNotifications.isEmpty())
+        }
+    }
+
+    @Test
+    fun preservesScrollPositionAcrossNavigationAndWhenClickedConversationIsDeleted() {
+        val roleManager = app.getSystemService(RoleManager::class.java)
+        shadowOf(roleManager).addHeldRole(RoleManager.ROLE_SMS)
+
+        // Seed 25 threads (newest is thread 25 at top, oldest is thread 1 at bottom)
+        for (i in 1..25) {
+            val suffix = i.toString().padStart(2, '0')
+            smsProvider.seedMessage(
+                "+155500000$suffix",
+                "Thread body $i",
+                date = i * 1000L,
+                type = Telephony.Sms.MESSAGE_TYPE_INBOX,
+                threadId = i.toLong()
+            )
+        }
+
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Thread body 25").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Scroll near the bottom (thread 3), open it, and come back
+            composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("Thread body 3"))
+            composeRule.onNodeWithText("Thread body 3").performClick()
+
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Thread body 3").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeRule.onNodeWithContentDescription("Back").performClick()
+
+            // Verify scroll position stayed near thread 3 rather than resetting to thread 25 at top
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Thread body 3").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Thread body 3").assertIsDisplayed()
+
+            // Edge case: click thread 3, delete its only message inside ChatScreen, then go Back
+            composeRule.onNodeWithText("Thread body 3").performClick()
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Thread body 3").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Thread body 3").performTouchInput { longClick() }
+            composeRule.onNodeWithText("Delete").performClick()
+
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("No messages yet.\nSay hello to +15550000003!")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeRule.onNodeWithContentDescription("Back").performClick()
+
+            // Should stay near the bottom (Thread body 4 / Thread body 2 visible) without crashing or jumping to top
+            composeRule.waitUntil(timeoutMillis = 5000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Thread body 4").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Thread body 4").assertIsDisplayed()
+            composeRule.onNodeWithText("Thread body 25").assertDoesNotExist()
         }
     }
 }
